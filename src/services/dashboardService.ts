@@ -54,6 +54,8 @@ export interface SearchableSummary {
     year: number | null;
     plate: string | null;
     vin: string | null;
+    internal_code: string | null;
+    shop_status: string;
     status: string;
   }>;
   orders: Array<{
@@ -92,6 +94,8 @@ export interface DashboardSnapshot {
     totalSoldUnits: number;
     totalVehicles: number;
     activeDismantlingVehicles: number;
+    publishedDonorVehicles: number;
+    openVehiclePartInquiries: number;
     pendingPurchaseRequests: number;
     paidOrdersToShip: number;
     totalOrdersCount: number;
@@ -192,6 +196,7 @@ export async function fetchDashboardSnapshot(
       movementsRes,
       adminSellersRes,
       catalogCountRes,
+      donorInquiriesRes,
     ] = await Promise.all([
       supabase
         .from('inventories')
@@ -203,7 +208,7 @@ export async function fetchDashboardSnapshot(
         .limit(1000),
       supabase
         .from('seller_vehicles')
-        .select('id, make, model, year, plate, vin, status, arrival_date, location, created_at')
+        .select('*')
         .eq('seller_id', sellerId)
         .order('created_at', { ascending: false })
         .limit(500),
@@ -250,6 +255,12 @@ export async function fetchDashboardSnapshot(
       isAdmin
         ? supabase.from('vehicles').select('id', { count: 'exact', head: true })
         : Promise.resolve({ count: null, error: null }),
+      supabase
+        .from('seller_vehicle_part_requests')
+        .select('id, status')
+        .eq('seller_id', sellerId)
+        .in('status', ['new', 'in_progress'])
+        .limit(200),
     ]);
 
     const parts = ((partsRes.data || []) as unknown) as RawPartRow[];
@@ -259,6 +270,7 @@ export async function fetchDashboardSnapshot(
     const ebayOrders: RawEbayOrderRow[] = ebayOrdersRes?.error ? [] : (ebayOrdersRes?.data || []);
     const ebayListings: RawEbayListingRow[] = ebayListingsRes?.error ? [] : (ebayListingsRes?.data || []);
     const movements = movementsRes.error ? [] : movementsRes.data || [];
+    const openDonorInquiries = donorInquiriesRes.error ? [] : donorInquiriesRes.data || [];
 
     // KPI Magazzino
     let totalStockUnits = 0;
@@ -327,6 +339,8 @@ export async function fetchDashboardSnapshot(
     const activeDismantlingVehicles = vehicles.filter(
       (v) => v.status === 'in_attesa' || v.status === 'bonificato' || v.status === 'in_smontaggio'
     ).length;
+    const publishedDonorVehicles = vehicles.filter((v) => v.shop_status === 'published').length;
+    const openVehiclePartInquiries = openDonorInquiries.length;
 
     // Ordini & Richieste
     const pendingPurchaseRequests = requests.filter(
@@ -407,6 +421,17 @@ export async function fetchDashboardSnapshot(
 
     // Centro Azioni & Avvisi Reali
     const alerts: OperationalAlert[] = [];
+
+    if (openVehiclePartInquiries > 0) {
+      alerts.push({
+        id: 'donor-vehicle-inquiries',
+        severity: 'warning',
+        title: `${openVehiclePartInquiries} richiest${openVehiclePartInquiries === 1 ? 'a' : 'e'} ricambi su veicoli completi`,
+        description: 'Clienti Autopia Shop hanno chiesto disponibilità di componenti da veicoli in demolizione.',
+        targetSection: 'vehicles',
+        count: openVehiclePartInquiries,
+      });
+    }
 
     if (pendingPurchaseRequests > 0) {
       alerts.push({
@@ -547,6 +572,8 @@ export async function fetchDashboardSnapshot(
           totalSoldUnits,
           totalVehicles: vehicles.length,
           activeDismantlingVehicles,
+          publishedDonorVehicles,
+          openVehiclePartInquiries,
           pendingPurchaseRequests,
           paidOrdersToShip,
           totalOrdersCount: orders.length,
@@ -579,6 +606,8 @@ export async function fetchDashboardSnapshot(
             year: v.year,
             plate: v.plate,
             vin: v.vin,
+            internal_code: v.internal_code || null,
+            shop_status: v.shop_status || 'draft',
             status: v.status,
           })),
           orders: orders.slice(0, 100).map((o) => ({

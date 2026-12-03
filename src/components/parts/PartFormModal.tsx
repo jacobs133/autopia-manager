@@ -38,10 +38,13 @@ import {
 } from '../../services/recommendedPartsService';
 import { uiClasses, Button, AlertBanner } from '../ui/DesignSystem';
 
+import { getVehicleInternalCode } from '../../types/vehicles';
+
 interface PartFormModalProps {
   sellerId: string;
   itemToEdit?: InventoryItem | null;
   initialSellerVehicleId?: string | null;
+  initialTitle?: string | null;
   onClose: () => void;
   onSuccess: (savedItem: InventoryItem) => void;
   onCreatedKeepOpen?: (savedItem: InventoryItem) => void;
@@ -51,13 +54,14 @@ export const PartFormModal: React.FC<PartFormModalProps> = ({
   sellerId,
   itemToEdit,
   initialSellerVehicleId,
+  initialTitle,
   onClose,
   onSuccess,
   onCreatedKeepOpen,
 }) => {
   const isEditing = Boolean(itemToEdit);
 
-  const [title, setTitle] = useState(itemToEdit?.title || '');
+  const [title, setTitle] = useState(itemToEdit?.title || initialTitle || '');
   const [oemCode, setOemCode] = useState(itemToEdit?.oem_code || '');
   const [internalCode, setInternalCode] = useState(itemToEdit?.internal_code || '');
   const [price, setPrice] = useState<string>(
@@ -519,14 +523,16 @@ export const PartFormModal: React.FC<PartFormModalProps> = ({
                   <option value="">-- Seleziona un veicolo dal piazzale --</option>
                   {yardVehicles.map((v) => (
                     <option key={v.id} value={v.id}>
-                      {v.plate ? `[Targa: ${v.plate}] ` : ''}
+                      [{getVehicleInternalCode(v)}] {v.plate ? `Targa ${v.plate} · ` : ''}
                       {v.make} {v.model} {v.generation ? `(${v.generation})` : ''} - {v.engine || ''}{' '}
                       {v.fuel_type || ''} {v.year ? `Anno ${v.year}` : ''}
                     </option>
                   ))}
                 </select>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#5C6B68]">
-                  <span>Il ricambio erediterà targa, telaio e compatibilità del veicolo.</span>
+                  <span>
+                    Il ricambio verrà associato al veicolo fisico (ID interno tracciato, targa e VIN sempre privati).
+                  </span>
                   <button
                     type="button"
                     onClick={() => setOriginType('catalog')}

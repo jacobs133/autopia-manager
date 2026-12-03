@@ -122,6 +122,7 @@ export const DesktopShell: React.FC<DesktopShellProps> = ({
     }
   };
 
+  const vehiclesAttentionCount = snapshot?.kpis.openVehiclePartInquiries || 0;
   const ordersAttentionCount =
     (snapshot?.kpis.pendingPurchaseRequests || 0) + (snapshot?.kpis.paidOrdersToShip || 0);
   const ebayAttentionCount = snapshot?.kpis.ebayOrdersToShip || 0;
@@ -141,6 +142,7 @@ export const DesktopShell: React.FC<DesktopShellProps> = ({
       group: 'Operatività',
       label: 'Veicoli Demoliti',
       icon: <Car className="w-4 h-4" />,
+      badgeCount: vehiclesAttentionCount > 0 ? vehiclesAttentionCount : undefined,
       disabled: !isApproved,
     },
     {

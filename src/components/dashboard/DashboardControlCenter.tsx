@@ -176,7 +176,7 @@ export const DashboardControlCenter: React.FC<DashboardControlCenterProps> = ({
           accent="cyan"
           hint={
             kpis
-              ? `${kpis.activeDismantlingVehicles} in lavorazione / smontaggio`
+              ? `${kpis.publishedDonorVehicles} su Shop · ${kpis.openVehiclePartInquiries} richieste · ${kpis.activeDismantlingVehicles} in smontaggio`
               : undefined
           }
           onClick={() => onSelectSection('vehicles')}

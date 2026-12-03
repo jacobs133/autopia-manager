@@ -1,10 +1,9 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
   Car,
   Plus,
   Search,
   RefreshCw,
-  AlertCircle,
   MapPin,
   ChevronLeft,
   ChevronRight,
@@ -15,6 +14,12 @@ import {
   Database as DatabaseIcon,
   Sparkles,
   Download,
+  Store,
+  MessageSquare,
+  PlayCircle,
+  PauseCircle,
+  Package,
+  ShieldCheck,
 } from 'lucide-react';
 import type {
   SellerVehicle,
@@ -22,10 +27,17 @@ import type {
   CatalogVehicle,
   CatalogBrowseFilters,
   CatalogMakeInfo,
+  ShopVehicleStatus,
+  EnrichedVehiclePartInquiry,
+  DonorSchemaCapabilities,
 } from '../../types/vehicles';
 import {
   VEHICLE_STATUS_OPTIONS,
+  SHOP_VEHICLE_STATUS_OPTIONS,
   FUEL_TYPE_OPTIONS,
+  getVehicleInternalCode,
+  normalizeShopVehicleStatus,
+  extractVehicleMileage,
 } from '../../types/vehicles';
 import {
   fetchSellerVehicles,
@@ -34,18 +46,29 @@ import {
   fetchCatalogModels,
   fetchCatalogTotalCount,
   clearCatalogCache,
+  checkDonorSchemaCapabilities,
+  resetDonorSchemaCapabilitiesCache,
+  updateVehicleShopPublicationStatus,
 } from '../../services/vehiclesService';
+import {
+  fetchSellerVehicleInquiries,
+  normalizeInquiryStatus,
+} from '../../services/vehicleInquiriesService';
+import { getSupabaseClient } from '../../services/supabaseClient';
 import { downloadCsvFile } from '../../utils/csvExport';
 import { VehicleFormModal } from './VehicleFormModal';
 import { VehicleDetailsModal } from './VehicleDetailsModal';
 import { DeleteVehicleModal } from './DeleteVehicleModal';
 import { VehiclePartsExtractorModal } from './VehiclePartsExtractorModal';
+import { VehicleInquiriesTab } from './VehicleInquiriesTab';
+import { PartFormModal } from '../parts/PartFormModal';
 import { useAuth } from '../../contexts/AuthContext';
 import { useDashboard } from '../../contexts/DashboardContext';
 import {
   AlertBanner,
   Button,
   EmptyState,
+  KpiCard,
   LoadingState,
   SectionHeader,
   StatusBadge,
@@ -58,23 +81,39 @@ export const VehiclesManager: React.FC = () => {
   const currentSeller = effectiveSellerProfile || sellerProfile;
   const sellerId = currentSeller?.id;
 
-  const [activeTab, setActiveTab] = useState<'yard' | 'catalog'>('yard');
+  const [activeTab, setActiveTab] = useState<'yard' | 'inquiries' | 'catalog'>('yard');
 
-  // TAB 1: Parco Veicoli
+  // Capacità schema DB condiviso (Autopia Shop + Manager)
+  const [schemaCaps, setSchemaCaps] = useState<DonorSchemaCapabilities | null>(null);
+
+  // TAB 1: Veicoli fisici in demolizione
   const [vehicles, setVehicles] = useState<SellerVehicle[]>([]);
   const [totalCount, setTotalCount] = useState<number>(0);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
+  const [linkedPartsCounts, setLinkedPartsCounts] = useState<Record<string, { total: number; online: number }>>({});
+  const [rowStatusBusyId, setRowStatusBusyId] = useState<string | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<{
+    tone: 'success' | 'danger' | 'warning' | 'info';
+    message: string;
+  } | null>(null);
 
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [debouncedSearch, setDebouncedSearch] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [shopStatusFilter, setShopStatusFilter] = useState<ShopVehicleStatus | 'all'>('all');
   const [fuelFilter, setFuelFilter] = useState<string>('all');
   const [yearFilter, setYearFilter] = useState<string>('');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const pageSize = 12;
 
-  // TAB 2: Catalogo Centrale
+  // TAB 2: Richieste ricambi su veicoli completi
+  const [inquiries, setInquiries] = useState<EnrichedVehiclePartInquiry[]>([]);
+  const [isInquiriesLoading, setIsInquiriesLoading] = useState<boolean>(false);
+  const [inquiriesSchemaMissing, setInquiriesSchemaMissing] = useState<boolean>(false);
+  const [inquiriesError, setInquiriesError] = useState<string | null>(null);
+
+  // TAB 3: Catalogo Centrale
   const [catalogVehicles, setCatalogVehicles] = useState<CatalogVehicle[]>([]);
   const [catalogTotalCount, setCatalogTotalCount] = useState<number>(11346);
   const [isCatalogLoading, setIsCatalogLoading] = useState<boolean>(false);
@@ -104,6 +143,12 @@ export const VehiclesManager: React.FC = () => {
   const [vehicleToDelete, setVehicleToDelete] = useState<SellerVehicle | null>(null);
   const [extractorVehicle, setExtractorVehicle] = useState<SellerVehicle | null>(null);
 
+  // Inserimento singolo ricambio collegato al veicolo o da richiesta cliente
+  const [singlePartTarget, setSinglePartTarget] = useState<{
+    vehicleId: string;
+    prefillTitle?: string;
+  } | null>(null);
+
   const debounceTimerRef = useRef<NodeJS.Timeout | null>(null);
   const handleSearchChange = (val: string) => {
     setSearchQuery(val);
@@ -124,6 +169,48 @@ export const VehiclesManager: React.FC = () => {
     }, 350);
   };
 
+  const loadSchemaCapabilities = useCallback(async (force = false) => {
+    if (force) resetDonorSchemaCapabilitiesCache();
+    const caps = await checkDonorSchemaCapabilities(force);
+    setSchemaCaps(caps);
+  }, []);
+
+  const loadLinkedPartsSummaryBatch = useCallback(
+    async (vehicleIds: string[]) => {
+      if (!sellerId || vehicleIds.length === 0) {
+        setLinkedPartsCounts({});
+        return;
+      }
+      const client = getSupabaseClient();
+      if (!client) return;
+      try {
+        const { data, error } = await client
+          .from('inventories')
+          .select('seller_vehicle_id, status, quantity')
+          .eq('seller_id', sellerId)
+          .in('seller_vehicle_id', vehicleIds)
+          .limit(2000);
+
+        if (error || !data) return;
+        const map: Record<string, { total: number; online: number }> = {};
+        for (const row of data) {
+          if (!row.seller_vehicle_id) continue;
+          if (!map[row.seller_vehicle_id]) {
+            map[row.seller_vehicle_id] = { total: 0, online: 0 };
+          }
+          map[row.seller_vehicle_id].total += 1;
+          if (row.status === 'available' && Number(row.quantity) > 0) {
+            map[row.seller_vehicle_id].online += 1;
+          }
+        }
+        setLinkedPartsCounts(map);
+      } catch {
+        // Non bloccante
+      }
+    },
+    [sellerId]
+  );
+
   const loadVehicles = useCallback(async () => {
     if (!sellerId) return;
 
@@ -133,6 +220,7 @@ export const VehiclesManager: React.FC = () => {
     const filters: VehicleFilters = {
       search: debouncedSearch,
       status: statusFilter,
+      shopStatus: shopStatusFilter,
       year: yearFilter ? Number(yearFilter) : null,
       fuelType: fuelFilter,
     };
@@ -152,21 +240,93 @@ export const VehiclesManager: React.FC = () => {
       } else {
         setVehicles(response.data);
         setTotalCount(response.totalCount);
+        loadLinkedPartsSummaryBatch(response.data.map((v) => v.id));
       }
-    } catch (err: any) {
-      setFetchError(err?.message || 'Errore imprevisto durante il caricamento');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Errore imprevisto durante il caricamento';
+      setFetchError(msg);
       setVehicles([]);
       setTotalCount(0);
     } finally {
       setIsLoading(false);
     }
-  }, [sellerId, debouncedSearch, statusFilter, fuelFilter, yearFilter, currentPage, pageSize]);
+  }, [
+    sellerId,
+    debouncedSearch,
+    statusFilter,
+    shopStatusFilter,
+    fuelFilter,
+    yearFilter,
+    currentPage,
+    pageSize,
+    loadLinkedPartsSummaryBatch,
+  ]);
+
+  const loadInquiries = useCallback(async () => {
+    if (!sellerId) return;
+    setIsInquiriesLoading(true);
+    setInquiriesError(null);
+    const res = await fetchSellerVehicleInquiries({ sellerId });
+    setInquiries(res.data || []);
+    setInquiriesSchemaMissing(res.schemaMissing);
+    setInquiriesError(res.error);
+    setIsInquiriesLoading(false);
+  }, [sellerId]);
+
+  useEffect(() => {
+    loadSchemaCapabilities();
+  }, [loadSchemaCapabilities]);
+
+  useEffect(() => {
+    if (sellerId) {
+      loadInquiries();
+    }
+  }, [sellerId, loadInquiries]);
 
   useEffect(() => {
     if (activeTab === 'yard') {
       loadVehicles();
     }
   }, [activeTab, loadVehicles]);
+
+  // Sincronizzazione Realtime bidirezionale con Autopia Shop
+  useEffect(() => {
+    const client = getSupabaseClient();
+    if (!client || !sellerId) return;
+
+    const channel = client
+      .channel(`donor-vehicles-sync-${sellerId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'seller_vehicles',
+          filter: `seller_id=eq.${sellerId}`,
+        },
+        () => {
+          loadVehicles();
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'seller_vehicle_part_requests',
+          filter: `seller_id=eq.${sellerId}`,
+        },
+        () => {
+          loadInquiries();
+          refreshSnapshot();
+        }
+      )
+      .subscribe();
+
+    return () => {
+      client.removeChannel(channel);
+    };
+  }, [sellerId, loadVehicles, loadInquiries, refreshSnapshot]);
 
   const loadCatalogData = useCallback(async () => {
     setIsCatalogLoading(true);
@@ -221,7 +381,7 @@ export const VehiclesManager: React.FC = () => {
         setCatalogMakeDetails(res.details || []);
       }
     } catch {
-      // Ignora errori minori non bloccanti
+      // Non bloccante
     }
   }, []);
 
@@ -273,10 +433,78 @@ export const VehiclesManager: React.FC = () => {
     }
   };
 
+  const handleQuickShopToggle = async (v: SellerVehicle) => {
+    if (!sellerId) return;
+    const currentShop = normalizeShopVehicleStatus(v.shop_status);
+    const nextStatus: ShopVehicleStatus = currentShop === 'published' ? 'unavailable' : 'published';
+
+    setRowStatusBusyId(v.id);
+    setActionFeedback(null);
+
+    const res = await updateVehicleShopPublicationStatus({
+      sellerId,
+      vehicleId: v.id,
+      nextShopStatus: nextStatus,
+      expectedUpdatedAt: v.updated_at,
+    });
+
+    setRowStatusBusyId(null);
+
+    if (res.conflictDetected) {
+      setActionFeedback({
+        tone: 'warning',
+        message: res.error || 'Il veicolo è stato modificato da Autopia Shop. Elenco aggiornato.',
+      });
+      loadVehicles();
+      return;
+    }
+
+    if (res.error || !res.data) {
+      setActionFeedback({
+        tone: 'danger',
+        message: res.error || 'Impossibile aggiornare lo stato di pubblicazione su Autopia Shop.',
+      });
+      return;
+    }
+
+    setVehicles((prev) => prev.map((row) => (row.id === v.id ? res.data! : row)));
+    refreshSnapshot();
+    setActionFeedback({
+      tone: 'success',
+      message:
+        nextStatus === 'published'
+          ? `${v.make} ${v.model} pubblicato su Autopia Shop come fonte di ricambi su richiesta (targa e VIN non visibili).`
+          : `${v.make} ${v.model} sospeso temporaneamente da Autopia Shop.`,
+    });
+  };
+
+  const handleOpenVehicleById = async (vehicleId: string) => {
+    const found = vehicles.find((v) => v.id === vehicleId);
+    if (found) {
+      setSelectedVehicleForDetails(found);
+      return;
+    }
+    const client = getSupabaseClient();
+    if (client && sellerId) {
+      const { data } = await client
+        .from('seller_vehicles')
+        .select('*')
+        .eq('id', vehicleId)
+        .eq('seller_id', sellerId)
+        .single();
+      if (data) {
+        setSelectedVehicleForDetails(data);
+        return;
+      }
+    }
+    setActiveTab('yard');
+  };
+
   const handleResetFilters = () => {
     setSearchQuery('');
     setDebouncedSearch('');
     setStatusFilter('all');
+    setShopStatusFilter('all');
     setFuelFilter('all');
     setYearFilter('');
     setCurrentPage(1);
@@ -294,7 +522,11 @@ export const VehiclesManager: React.FC = () => {
   };
 
   const hasActiveFilters = Boolean(
-    debouncedSearch || statusFilter !== 'all' || fuelFilter !== 'all' || yearFilter
+    debouncedSearch ||
+      statusFilter !== 'all' ||
+      shopStatusFilter !== 'all' ||
+      fuelFilter !== 'all' ||
+      yearFilter
   );
 
   const hasActiveCatalogFilters = Boolean(
@@ -309,12 +541,33 @@ export const VehiclesManager: React.FC = () => {
   const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
   const totalCatalogPages = Math.max(1, Math.ceil(catalogTotalCount / catalogPageSize));
 
-  const getStatusBadge = (statusValue: string) => {
+  const openInquiriesCount = useMemo(
+    () =>
+      inquiries.filter((i) => ['new', 'in_progress'].includes(normalizeInquiryStatus(i.status)))
+        .length,
+    [inquiries]
+  );
+
+  const publishedInPageCount = useMemo(
+    () => vehicles.filter((v) => normalizeShopVehicleStatus(v.shop_status) === 'published').length,
+    [vehicles]
+  );
+
+  const draftOrPausedInPageCount = useMemo(
+    () =>
+      vehicles.filter((v) => {
+        const st = normalizeShopVehicleStatus(v.shop_status);
+        return st === 'draft' || st === 'unavailable';
+      }).length,
+    [vehicles]
+  );
+
+  const getYardStatusBadge = (statusValue: string) => {
     const found = VEHICLE_STATUS_OPTIONS.find((s) => s.value === statusValue);
     if (found) {
       return (
         <span
-          className={`inline-flex items-center text-[11px] font-semibold px-2 py-0.5 rounded-md border whitespace-nowrap ${found.color}`}
+          className={`inline-flex items-center text-[10.5px] font-semibold px-2 py-0.5 rounded-md border whitespace-nowrap ${found.color}`}
         >
           {found.label}
         </span>
@@ -323,23 +576,36 @@ export const VehiclesManager: React.FC = () => {
     return <StatusBadge tone="neutral">{statusValue || 'Non specificato'}</StatusBadge>;
   };
 
+  const getShopStatusBadge = (rawStatus?: string | null) => {
+    const st = normalizeShopVehicleStatus(rawStatus);
+    const found =
+      SHOP_VEHICLE_STATUS_OPTIONS.find((o) => o.value === st) || SHOP_VEHICLE_STATUS_OPTIONS[0];
+    return <StatusBadge tone={found.tone}>{found.shortLabel}</StatusBadge>;
+  };
+
   const handleExportYardCsv = () => {
     if (vehicles.length === 0) return;
     const headers = [
+      'ID Interno',
       'Marca',
       'Modello',
       'Serie',
       'Versione',
       'Anno',
-      'Targa',
-      'VIN',
+      'Targa (Interno)',
+      'VIN (Interno)',
       'Motore',
+      'Cilindrata',
       'Alimentazione',
-      'Stato',
+      'Chilometraggio',
+      'Colore',
+      'Stato Piazzale',
+      'Stato Autopia Shop',
       'Posizione Piazzale',
       'Data Ingresso',
     ];
     const rows = vehicles.map((v) => [
+      getVehicleInternalCode(v),
       v.make,
       v.model,
       v.generation || '',
@@ -348,12 +614,16 @@ export const VehiclesManager: React.FC = () => {
       v.plate || '',
       v.vin || '',
       v.engine || '',
+      v.displacement || '',
       v.fuel_type || '',
+      extractVehicleMileage(v) ?? '',
+      v.color || '',
       v.status,
+      normalizeShopVehicleStatus(v.shop_status),
       v.location || '',
       v.arrival_date || '',
     ]);
-    downloadCsvFile(`veicoli_piazzale_${new Date().toISOString().slice(0, 10)}.csv`, headers, rows);
+    downloadCsvFile(`veicoli_demolizione_${new Date().toISOString().slice(0, 10)}.csv`, headers, rows);
   };
 
   return (
@@ -362,7 +632,7 @@ export const VehiclesManager: React.FC = () => {
       <SectionHeader
         icon={<Car className="w-5 h-5" />}
         title="Veicoli in Demolizione & Catalogo"
-        description="Registra targhe, telai VIN, gestisci le posizioni in piazzale ed estrai rapidamente i ricambi compatibili."
+        description="Registra veicoli fisici completi, gestisci galleria foto, pubblica su Autopia Shop come fonte ricambi su richiesta (senza targa/VIN) e rispondi alle richieste."
         actions={
           activeTab === 'catalog' ? (
             <Button
@@ -375,6 +645,18 @@ export const VehiclesManager: React.FC = () => {
             >
               {!isRefreshingCache && <RefreshCw className="w-3.5 h-3.5" />}
               <span>{isRefreshingCache ? 'Sincronizzazione...' : 'Aggiorna catalogo'}</span>
+            </Button>
+          ) : activeTab === 'inquiries' ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => loadInquiries()}
+              disabled={isInquiriesLoading}
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${isInquiriesLoading ? 'animate-spin text-[#074E44]' : ''}`}
+              />
+              <span>Aggiorna richieste</span>
             </Button>
           ) : (
             <>
@@ -392,7 +674,10 @@ export const VehiclesManager: React.FC = () => {
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => loadVehicles()}
+                onClick={() => {
+                  loadVehicles();
+                  loadInquiries();
+                }}
                 disabled={isLoading}
                 title="Aggiorna elenco"
               >
@@ -410,7 +695,7 @@ export const VehiclesManager: React.FC = () => {
                 }}
               >
                 <Plus className="w-4 h-4" />
-                <span>Aggiungi veicolo</span>
+                <span>Nuovo veicolo completo</span>
               </Button>
             </>
           )
@@ -423,8 +708,32 @@ export const VehiclesManager: React.FC = () => {
         </AlertBanner>
       )}
 
+      {actionFeedback && (
+        <AlertBanner tone={actionFeedback.tone} onDismiss={() => setActionFeedback(null)}>
+          {actionFeedback.message}
+        </AlertBanner>
+      )}
+
+      {schemaCaps &&
+        (!schemaCaps.extendedColumnsAvailable ||
+          !schemaCaps.imagesTableAvailable ||
+          !schemaCaps.inquiriesTableAvailable) && (
+          <AlertBanner
+            tone="info"
+            title="Aggiornamento schema Supabase per pubblicazione completa veicoli"
+            action={
+              <Button size="xs" variant="secondary" onClick={() => loadSchemaCapabilities(true)}>
+                Verifica attivazione
+              </Button>
+            }
+          >
+            Alcune colonne o tabelle condivise per la vetrina Autopia Shop non risultano ancora attive su questo progetto Supabase. Esegui la migrazione idempotente{' '}
+            <span className="font-mono font-semibold">donor_vehicles_migration.sql</span> per abilitare pubblicazione Shop multi-stato, galleria fotografica dedicata e richieste ricambi dai clienti.
+          </AlertBanner>
+        )}
+
       {/* 2. Switcher Schede */}
-      <div className="inline-flex items-center gap-1 p-1 bg-[#DCE4E2] rounded-xl self-start">
+      <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-[#DCE4E2] rounded-xl self-start">
         <button
           type="button"
           onClick={() => setActiveTab('yard')}
@@ -435,8 +744,30 @@ export const VehiclesManager: React.FC = () => {
           }`}
         >
           <Car className={`w-3.5 h-3.5 ${activeTab === 'yard' ? 'text-[#5EEAD4]' : ''}`} />
-          <span>Parco veicoli</span>
+          <span>Veicoli fisici in demolizione</span>
           <span className="font-mono tabular-nums text-[11px] opacity-80">({totalCount})</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('inquiries')}
+          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap ${
+            activeTab === 'inquiries'
+              ? 'bg-[#121B1A] text-white shadow-xs'
+              : 'text-[#455451] hover:text-[#131C1B]'
+          }`}
+        >
+          <MessageSquare
+            className={`w-3.5 h-3.5 ${activeTab === 'inquiries' ? 'text-[#5EEAD4]' : ''}`}
+          />
+          <span>Richieste ricambi su veicoli</span>
+          {openInquiriesCount > 0 ? (
+            <span className="px-1.5 py-0.2 rounded bg-amber-600 text-white font-mono tabular-nums text-[10px] font-bold">
+              {openInquiriesCount}
+            </span>
+          ) : (
+            <span className="font-mono tabular-nums text-[11px] opacity-80">({inquiries.length})</span>
+          )}
         </button>
 
         <button
@@ -457,13 +788,45 @@ export const VehiclesManager: React.FC = () => {
       </div>
 
       {/* ============================================================== */}
-      {/* TAB 1: PARCO VEICOLI DEMOLITI                                  */}
+      {/* TAB 1: VEICOLI FISICI IN DEMOLIZIONE                           */}
       {/* ============================================================== */}
       {activeTab === 'yard' && (
         <div className="space-y-4">
+          {/* Strip KPI Veicoli Completi */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <KpiCard
+              label="Veicoli fisici filtrati"
+              value={totalCount.toLocaleString('it-IT')}
+              icon={<Car className="w-4 h-4" />}
+              hint="Esemplari reali in sede"
+            />
+            <KpiCard
+              label="Pubblicati su Shop (vista)"
+              value={publishedInPageCount.toLocaleString('it-IT')}
+              icon={<Store className="w-4 h-4" />}
+              accent="success"
+              hint="Visibili ai clienti su richiesta"
+            />
+            <KpiCard
+              label="In lavorazione / sospesi"
+              value={draftOrPausedInPageCount.toLocaleString('it-IT')}
+              icon={<ShieldCheck className="w-4 h-4" />}
+              accent="cyan"
+              hint="Visibili solo internamente"
+            />
+            <KpiCard
+              label="Richieste clienti aperte"
+              value={openInquiriesCount.toLocaleString('it-IT')}
+              icon={<MessageSquare className="w-4 h-4" />}
+              accent={openInquiriesCount > 0 ? 'warning' : 'default'}
+              hint="Clicca per gestire le risposte"
+              onClick={() => setActiveTab('inquiries')}
+            />
+          </div>
+
           <div className={`${uiClasses.card} p-3.5`}>
             <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
-              <div className="md:col-span-5 relative">
+              <div className="md:col-span-4 relative">
                 <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-[#7B8B88]">
                   <Search className="w-4 h-4" />
                 </div>
@@ -471,7 +834,7 @@ export const VehiclesManager: React.FC = () => {
                   type="text"
                   value={searchQuery}
                   onChange={(e) => handleSearchChange(e.target.value)}
-                  placeholder="Cerca per marca, modello, targa, VIN o versione..."
+                  placeholder="Cerca ID interno, marca, modello, targa, VIN..."
                   className={`${uiClasses.input} pl-9 pr-8`}
                 />
                 {searchQuery && (
@@ -485,7 +848,25 @@ export const VehiclesManager: React.FC = () => {
                 )}
               </div>
 
-              <div className="md:col-span-3">
+              <div className="md:col-span-2">
+                <select
+                  value={shopStatusFilter}
+                  onChange={(e) => {
+                    setShopStatusFilter(e.target.value as ShopVehicleStatus | 'all');
+                    setCurrentPage(1);
+                  }}
+                  className={uiClasses.select}
+                >
+                  <option value="all">Stato Shop: Tutti</option>
+                  {SHOP_VEHICLE_STATUS_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      Shop: {opt.shortLabel}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="md:col-span-2">
                 <select
                   value={statusFilter}
                   onChange={(e) => {
@@ -494,7 +875,7 @@ export const VehiclesManager: React.FC = () => {
                   }}
                   className={uiClasses.select}
                 >
-                  <option value="all">Tutti gli stati</option>
+                  <option value="all">Stato Piazzale</option>
                   {VEHICLE_STATUS_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>
                       {opt.label}
@@ -560,14 +941,14 @@ export const VehiclesManager: React.FC = () => {
               </div>
             )}
 
-            {isLoading && <LoadingState message="Caricamento parco veicoli..." />}
+            {isLoading && <LoadingState message="Caricamento veicoli fisici in demolizione..." />}
 
             {!isLoading && !fetchError && vehicles.length === 0 && !hasActiveFilters && (
               <div className="p-6">
                 <EmptyState
                   icon={<Car className="w-5 h-5" />}
-                  title="Nessun veicolo registrato"
-                  description="Aggiungi il primo veicolo nel tuo parco auto oppure seleziona un modello dal catalogo centrale Autopia."
+                  title="Nessun veicolo fisico registrato"
+                  description="Registra un veicolo completo arrivato in struttura per pubblicarlo su Autopia Shop come fonte di ricambi su richiesta o per estrarne i singoli componenti."
                   action={
                     <div className="flex items-center gap-2">
                       <Button
@@ -580,7 +961,7 @@ export const VehiclesManager: React.FC = () => {
                         }}
                       >
                         <Plus className="w-4 h-4" />
-                        <span>Registra veicolo</span>
+                        <span>Nuovo veicolo completo</span>
                       </Button>
                       <Button variant="secondary" size="sm" onClick={() => setActiveTab('catalog')}>
                         <DatabaseIcon className="w-3.5 h-3.5" />
@@ -612,119 +993,185 @@ export const VehiclesManager: React.FC = () => {
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>
                     <tr className={uiClasses.tableHeadRow}>
-                      <th className="py-3 px-4">Targa / VIN</th>
-                      <th className="py-3 px-4">Marca e Modello</th>
-                      <th className="py-3 px-4">Anno / Versione</th>
-                      <th className="py-3 px-4">Motore / Alim.</th>
-                      <th className="py-3 px-4">Stato</th>
-                      <th className="py-3 px-4">Posizione</th>
-                      <th className="py-3 px-4">Ingresso</th>
+                      <th className="py-3 px-4">Veicolo / ID Interno</th>
+                      <th className="py-3 px-4">Dati Interni (Privati)</th>
+                      <th className="py-3 px-4">Specifiche Tecniche</th>
+                      <th className="py-3 px-4">Ricambi Collegati</th>
+                      <th className="py-3 px-4">Stato Piazzale</th>
+                      <th className="py-3 px-4">Autopia Shop</th>
                       <th className="py-3 px-4 text-right">Azioni</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#EEF2F1]">
-                    {vehicles.map((v) => (
-                      <tr key={v.id} className="hover:bg-[#F7FAF9] transition-colors">
-                        <td className="py-3 px-4 font-mono">
-                          {v.plate ? (
-                            <span className="px-2 py-0.5 rounded-md bg-[#F3F6F5] border border-[#D7E0DE] text-[#1A2322] font-bold tracking-wider">
-                              {v.plate}
-                            </span>
-                          ) : (
-                            <span className="text-[#7B8B88] italic font-sans">Senza targa</span>
-                          )}
-                          {v.vin && (
-                            <span className="block text-[10px] text-[#748481] mt-1 truncate max-w-[140px]" title={v.vin}>
-                              {v.vin}
-                            </span>
-                          )}
-                        </td>
+                    {vehicles.map((v) => {
+                      const shopSt = normalizeShopVehicleStatus(v.shop_status);
+                      const counts = linkedPartsCounts[v.id] || { total: 0, online: 0 };
+                      const km = extractVehicleMileage(v);
+                      const isRowBusy = rowStatusBusyId === v.id;
 
-                        <td className="py-3 px-4">
-                          <div className="font-bold text-[#1A2322]">
-                            {v.make} {v.model}
-                          </div>
-                          {v.generation && (
-                            <div className="text-[11px] text-[#5C6B68]">Serie {v.generation}</div>
-                          )}
-                        </td>
+                      return (
+                        <tr
+                          key={v.id}
+                          onClick={() => setSelectedVehicleForDetails(v)}
+                          className="hover:bg-[#F7FAF9] transition-colors cursor-pointer"
+                        >
+                          <td className="py-3 px-4">
+                            <div className="flex items-center gap-3">
+                              <div className="w-12 h-10 rounded-lg bg-[#EDF2F1] border border-[#D7E0DE] overflow-hidden flex items-center justify-center shrink-0">
+                                {v.photo_url ? (
+                                  <img
+                                    src={v.photo_url}
+                                    alt={`${v.make} ${v.model}`}
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <Car className="w-4 h-4 text-[#7B8B88]" />
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#EAF3F1] border border-[#C6DFDA] text-[#074E44]">
+                                    {getVehicleInternalCode(v)}
+                                  </span>
+                                  {v.year && (
+                                    <span className="font-mono text-[11px] font-semibold text-[#374845] tabular-nums">
+                                      {v.year}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="font-bold text-[#1A2322] mt-0.5 truncate max-w-[200px]">
+                                  {v.make} {v.model}
+                                </div>
+                                <div className="text-[11px] text-[#5C6B68] truncate max-w-[200px]">
+                                  {v.version || (v.generation ? `Serie ${v.generation}` : 'Versione n.d.')}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
 
-                        <td className="py-3 px-4">
-                          <div className="font-semibold text-[#1A2322] tabular-nums">
-                            {v.year || '—'}
-                          </div>
-                          <div className="text-[11px] text-[#5C6B68] truncate max-w-[150px]" title={v.version || ''}>
-                            {v.version || 'Base'}
-                          </div>
-                        </td>
+                          <td className="py-3 px-4">
+                            <div className="font-mono">
+                              {v.plate ? (
+                                <span className="px-2 py-0.5 rounded bg-[#F3F6F5] border border-[#D7E0DE] text-[#1A2322] font-bold tracking-wider">
+                                  {v.plate}
+                                </span>
+                              ) : (
+                                <span className="text-[#7B8B88] italic font-sans">Senza targa</span>
+                              )}
+                            </div>
+                            {v.vin && (
+                              <span
+                                className="block text-[10px] font-mono text-[#748481] mt-1 truncate max-w-[130px]"
+                                title={v.vin}
+                              >
+                                {v.vin}
+                              </span>
+                            )}
+                            {v.location && (
+                              <div className="text-[11px] text-[#374845] mt-1 inline-flex items-center gap-1">
+                                <MapPin className="w-3 h-3 text-[#074E44]" />
+                                <span>{v.location}</span>
+                              </div>
+                            )}
+                          </td>
 
-                        <td className="py-3 px-4">
-                          <div className="text-[#1A2322] font-mono text-[11px]">
-                            {v.engine || '—'}
-                          </div>
-                          <div className="text-[11px] text-[#5C6B68]">{v.fuel_type || '—'}</div>
-                        </td>
+                          <td className="py-3 px-4">
+                            <div className="text-[#1A2322] font-mono text-[11px]">
+                              {v.engine || '—'}
+                              {v.displacement ? ` · ${v.displacement}` : ''}
+                            </div>
+                            <div className="text-[11px] text-[#5C6B68]">
+                              {v.fuel_type || '—'}
+                              {km !== null ? ` · ${km.toLocaleString('it-IT')} km` : ''}
+                            </div>
+                          </td>
 
-                        <td className="py-3 px-4">{getStatusBadge(v.status)}</td>
+                          <td className="py-3 px-4">
+                            <div className="inline-flex items-center gap-1.5 font-mono text-[11px] font-bold text-[#131C1B] tabular-nums">
+                              <Package className="w-3.5 h-3.5 text-[#074E44]" />
+                              <span>{counts.total} estratti</span>
+                            </div>
+                            <div className="text-[11px] text-[#5C6B68] tabular-nums">
+                              {counts.online} online
+                            </div>
+                          </td>
 
-                        <td className="py-3 px-4 text-[#374845]">
-                          {v.location ? (
-                            <span className="inline-flex items-center gap-1">
-                              <MapPin className="w-3.5 h-3.5 text-[#074E44] shrink-0" />
-                              <span>{v.location}</span>
-                            </span>
-                          ) : (
-                            <span className="text-[#93A3A0]">—</span>
-                          )}
-                        </td>
+                          <td className="py-3 px-4">{getYardStatusBadge(v.status)}</td>
 
-                        <td className="py-3 px-4 text-[#5C6B68] font-mono tabular-nums text-[11px]">
-                          {v.arrival_date || '—'}
-                        </td>
+                          <td className="py-3 px-4" onClick={(e) => e.stopPropagation()}>
+                            <div className="flex flex-col items-start gap-1.5">
+                              {getShopStatusBadge(v.shop_status)}
+                              {shopSt !== 'archived' && (
+                                <button
+                                  type="button"
+                                  disabled={isRowBusy}
+                                  onClick={() => handleQuickShopToggle(v)}
+                                  className={`text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                                    shopSt === 'published'
+                                      ? 'text-amber-700 hover:underline'
+                                      : 'text-[#074E44] hover:underline'
+                                  }`}
+                                >
+                                  {shopSt === 'published' ? (
+                                    <>
+                                      <PauseCircle className="w-3 h-3" />
+                                      <span>Sospendi</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <PlayCircle className="w-3 h-3" />
+                                      <span>Pubblica su Shop</span>
+                                    </>
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          </td>
 
-                        <td className="py-3 px-4 text-right">
-                          <div className="flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => setExtractorVehicle(v)}
-                              title="Recupera e carica ricambi da questo veicolo"
-                              className="px-2.5 py-1.5 bg-[#EAF3F1] hover:bg-[#DCECE9] border border-[#C6DFDA] text-[#074E44] rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
-                            >
-                              <Sparkles className="w-3 h-3" />
-                              <span className="hidden sm:inline">Recupera ricambi</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setSelectedVehicleForDetails(v)}
-                              title="Visualizza scheda"
-                              className="p-1.5 hover:bg-[#EDF2F1] text-[#5C6B68] hover:text-[#1A2322] rounded-lg transition-colors cursor-pointer"
-                            >
-                              <Eye className="w-4 h-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setVehicleToEdit(v);
-                                setCatalogVehicleToRegister(null);
-                                setIsFormModalOpen(true);
-                              }}
-                              title="Modifica veicolo"
-                              className="p-1.5 hover:bg-[#EAF3F1] text-[#074E44] rounded-lg transition-colors cursor-pointer"
-                            >
-                              <Edit2 className="w-4 h-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setVehicleToDelete(v)}
-                              title="Elimina veicolo"
-                              className="p-1.5 hover:bg-red-50 text-red-600 rounded-lg transition-colors cursor-pointer"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                          <td className="py-3 px-4 text-right" onClick={(e) => e.stopPropagation()}>
+                            <div className="flex items-center justify-end gap-1">
+                              <button
+                                type="button"
+                                onClick={() => setExtractorVehicle(v)}
+                                title="Estrai e cataloga singoli ricambi da questo veicolo"
+                                className="px-2 py-1.5 bg-[#EAF3F1] hover:bg-[#DCECE9] border border-[#C6DFDA] text-[#074E44] rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                <Sparkles className="w-3 h-3" />
+                                <span className="hidden xl:inline">Estrai ricambi</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedVehicleForDetails(v)}
+                                title="Apri scheda completa, stato Shop e ricambi"
+                                className="p-1.5 hover:bg-[#EDF2F1] text-[#5C6B68] hover:text-[#1A2322] rounded-lg transition-colors cursor-pointer"
+                              >
+                                <Eye className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setVehicleToEdit(v);
+                                  setCatalogVehicleToRegister(null);
+                                  setIsFormModalOpen(true);
+                                }}
+                                title="Modifica veicolo e foto"
+                                className="p-1.5 hover:bg-[#EAF3F1] text-[#074E44] rounded-lg transition-colors cursor-pointer"
+                              >
+                                <Edit2 className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setVehicleToDelete(v)}
+                                title="Elimina veicolo"
+                                className="p-1.5 hover:bg-red-50 text-red-600 rounded-lg transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -735,7 +1182,8 @@ export const VehiclesManager: React.FC = () => {
                 <div className="tabular-nums">
                   Visualizzati{' '}
                   <strong className="text-[#1A2322]">
-                    {Math.min(totalCount, (currentPage - 1) * pageSize + 1)}–{Math.min(totalCount, currentPage * pageSize)}
+                    {Math.min(totalCount, (currentPage - 1) * pageSize + 1)}–
+                    {Math.min(totalCount, currentPage * pageSize)}
                   </strong>{' '}
                   di <strong className="text-[#1A2322]">{totalCount}</strong> veicoli
                 </div>
@@ -770,7 +1218,32 @@ export const VehiclesManager: React.FC = () => {
       )}
 
       {/* ============================================================== */}
-      {/* TAB 2: CATALOGO MODELLI AUTOPIA                                */}
+      {/* TAB 2: RICHIESTE RICAMBI SU VEICOLI COMPLETI                   */}
+      {/* ============================================================== */}
+      {activeTab === 'inquiries' && sellerId && (
+        <VehicleInquiriesTab
+          sellerId={sellerId}
+          inquiries={inquiries}
+          isLoading={isInquiriesLoading}
+          schemaMissing={inquiriesSchemaMissing}
+          error={inquiriesError}
+          onRefresh={() => {
+            loadInquiries();
+            refreshSnapshot();
+          }}
+          onOpenVehicle={handleOpenVehicleById}
+          onCreatePartDraftFromInquiry={(inq) =>
+            setSinglePartTarget({
+              vehicleId: inq.seller_vehicle_id,
+              prefillTitle: inq.requested_part_name,
+            })
+          }
+          vehiclesIndex={vehicles}
+        />
+      )}
+
+      {/* ============================================================== */}
+      {/* TAB 3: CATALOGO MODELLI AUTOPIA                                */}
       {/* ============================================================== */}
       {activeTab === 'catalog' && (
         <div className="space-y-4">
@@ -1046,6 +1519,9 @@ export const VehiclesManager: React.FC = () => {
             loadVehicles();
             refreshSnapshot();
             setActiveTab('yard');
+            if (selectedVehicleForDetails?.id === savedVehicle.id) {
+              setSelectedVehicleForDetails(savedVehicle);
+            }
             if (andOpenPartsExtractor) {
               setExtractorVehicle(savedVehicle);
             }
@@ -1056,22 +1532,51 @@ export const VehiclesManager: React.FC = () => {
         />
       )}
 
-      <VehicleDetailsModal
-        vehicle={selectedVehicleForDetails}
-        onClose={() => setSelectedVehicleForDetails(null)}
-        onEdit={(v) => {
-          setVehicleToEdit(v);
-          setCatalogVehicleToRegister(null);
-          setIsFormModalOpen(true);
-        }}
-        onDelete={(v) => {
-          setSelectedVehicleForDetails(null);
-          setVehicleToDelete(v);
-        }}
-        onExtractParts={(v) => {
-          setExtractorVehicle(v);
-        }}
-      />
+      {sellerId && (
+        <VehicleDetailsModal
+          sellerId={sellerId}
+          vehicle={selectedVehicleForDetails}
+          onClose={() => setSelectedVehicleForDetails(null)}
+          onEdit={(v) => {
+            setVehicleToEdit(v);
+            setCatalogVehicleToRegister(null);
+            setIsFormModalOpen(true);
+          }}
+          onDelete={(v) => {
+            setSelectedVehicleForDetails(null);
+            setVehicleToDelete(v);
+          }}
+          onVehicleUpdated={(updated) => {
+            setVehicles((prev) => prev.map((row) => (row.id === updated.id ? updated : row)));
+            setSelectedVehicleForDetails(updated);
+            refreshSnapshot();
+          }}
+          onExtractParts={(v) => {
+            setExtractorVehicle(v);
+          }}
+          onAddSinglePart={(v, prefillTitle) => {
+            setSinglePartTarget({ vehicleId: v.id, prefillTitle });
+          }}
+        />
+      )}
+
+      {sellerId && singlePartTarget && (
+        <PartFormModal
+          sellerId={sellerId}
+          initialSellerVehicleId={singlePartTarget.vehicleId}
+          initialTitle={singlePartTarget.prefillTitle}
+          onClose={() => setSinglePartTarget(null)}
+          onSuccess={() => {
+            setSinglePartTarget(null);
+            loadVehicles();
+            refreshSnapshot();
+          }}
+          onCreatedKeepOpen={() => {
+            loadVehicles();
+            refreshSnapshot();
+          }}
+        />
+      )}
 
       {sellerId && extractorVehicle && (
         <VehiclePartsExtractorModal

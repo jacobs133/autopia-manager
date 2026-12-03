@@ -22,7 +22,7 @@ import {
 import { useAuth } from '../../contexts/AuthContext';
 import { useDashboard } from '../../contexts/DashboardContext';
 import type { InventoryItem, InventoryFilters } from '../../types/inventory';
-import type { SellerVehicle } from '../../types/vehicles';
+import { getVehicleInternalCode, type SellerVehicle } from '../../types/vehicles';
 import {
   fetchSellerInventory,
   deleteInventoryItem,
@@ -415,10 +415,10 @@ export const PartsManager: React.FC = () => {
             }}
             className={uiClasses.select}
           >
-            <option value="all">Tutti i veicoli piazzale</option>
+            <option value="all">Tutti i veicoli fisici in demolizione</option>
             {yardVehicles.map((v) => (
               <option key={v.id} value={v.id}>
-                {v.plate ? `[${v.plate}] ` : ''}
+                [{getVehicleInternalCode(v)}] {v.plate ? `${v.plate} · ` : ''}
                 {v.make} {v.model}
               </option>
             ))}
@@ -563,12 +563,19 @@ export const PartsManager: React.FC = () => {
                           <div className="font-bold text-[#131C1B] group-hover:text-[#074E44] transition-colors">
                             {item.title}
                           </div>
-                          {item.seller_vehicle_id && (
-                            <div className="text-[11px] text-[#566663] flex items-center gap-1 mt-0.5">
-                              <Car className="w-3 h-3 text-[#0D9488]" />
-                              <span>Veicolo piazzale associato</span>
-                            </div>
-                          )}
+                          {item.seller_vehicle_id && (() => {
+                            const linkedVeh = yardVehicles.find((v) => v.id === item.seller_vehicle_id);
+                            return (
+                              <div className="text-[11px] text-[#566663] flex items-center gap-1 mt-0.5">
+                                <Car className="w-3 h-3 text-[#0D9488] shrink-0" />
+                                <span className="truncate max-w-[240px]">
+                                  {linkedVeh
+                                    ? `${linkedVeh.make} ${linkedVeh.model} (${getVehicleInternalCode(linkedVeh)})`
+                                    : 'Veicolo fisico associato'}
+                                </span>
+                              </div>
+                            );
+                          })()}
                         </td>
 
                         <td className="py-3 px-4 font-mono">

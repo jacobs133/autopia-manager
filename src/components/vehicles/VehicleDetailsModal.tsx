@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   X,
   Car,
@@ -7,113 +7,252 @@ import {
   Edit2,
   Trash2,
   Package,
-  Info,
-  ExternalLink,
+  Store,
   CheckCircle2,
   AlertTriangle,
   Database as DatabaseIcon,
   Loader2,
+  PauseCircle,
+  Archive,
+  PlayCircle,
+  Lock,
+  ShieldCheck,
+  Camera,
+  MessageSquare,
+  Plus,
+  ClipboardList,
+  Sparkles,
 } from 'lucide-react';
-import type { SellerVehicle, CatalogVehicle } from '../../types/vehicles';
-import { VEHICLE_STATUS_OPTIONS } from '../../types/vehicles';
-import { checkVehicleLinkedParts, fetchCatalogVehicleById } from '../../services/vehiclesService';
-import { Button, StatusBadge } from '../ui/DesignSystem';
+import type {
+  SellerVehicle,
+  SellerVehicleImage,
+  CatalogVehicle,
+  ShopVehicleStatus,
+  VehiclePartsSummary,
+  EnrichedVehiclePartInquiry,
+} from '../../types/vehicles';
+import {
+  VEHICLE_STATUS_OPTIONS,
+  SHOP_VEHICLE_STATUS_OPTIONS,
+  VEHICLE_IMAGE_CATEGORIES,
+  VEHICLE_INQUIRY_STATUS_OPTIONS,
+  extractVehicleMileage,
+  getVehicleInternalCode,
+  normalizeShopVehicleStatus,
+  buildPrivacySafeShopPayload,
+} from '../../types/vehicles';
+import {
+  fetchCatalogVehicleById,
+  fetchVehiclePartsSummary,
+  computeUncataloguedChecklist,
+  updateVehicleShopPublicationStatus,
+  type UncataloguedChecklistGroup,
+} from '../../services/vehiclesService';
+import { fetchVehicleImages } from '../../services/vehicleMediaService';
+import {
+  fetchSellerVehicleInquiries,
+  normalizeInquiryStatus,
+  updateVehicleInquiryStatus,
+} from '../../services/vehicleInquiriesService';
+import { Button, StatusBadge, AlertBanner, uiClasses } from '../ui/DesignSystem';
 
 interface VehicleDetailsModalProps {
+  sellerId: string;
   vehicle: SellerVehicle | null;
   onClose: () => void;
   onEdit: (vehicle: SellerVehicle) => void;
   onDelete: (vehicle: SellerVehicle) => void;
+  onVehicleUpdated?: (vehicle: SellerVehicle) => void;
   onExtractParts?: (vehicle: SellerVehicle) => void;
+  onAddSinglePart?: (vehicle: SellerVehicle, prefillTitle?: string) => void;
 }
 
+type DetailsTab = 'overview' | 'parts' | 'inquiries';
+
 export const VehicleDetailsModal: React.FC<VehicleDetailsModalProps> = ({
+  sellerId,
   vehicle,
   onClose,
   onEdit,
   onDelete,
+  onVehicleUpdated,
   onExtractParts,
+  onAddSinglePart,
 }) => {
-  const [linkedPartsCount, setLinkedPartsCount] = useState<number | null>(null);
-  const [isCheckingParts, setIsCheckingParts] = useState(false);
+  const [currentVehicle, setCurrentVehicle] = useState<SellerVehicle | null>(vehicle);
+  const [activeTab, setActiveTab] = useState<DetailsTab>('overview');
+
+  const [images, setImages] = useState<SellerVehicleImage[]>([]);
+  const [selectedImage, setSelectedImage] = useState<SellerVehicleImage | null>(null);
+  const [isLoadingMedia, setIsLoadingMedia] = useState(false);
 
   const [catalogVehicle, setCatalogVehicle] = useState<CatalogVehicle | null>(null);
   const [isLoadingCatalog, setIsLoadingCatalog] = useState(false);
-  const [catalogError, setCatalogError] = useState<string | null>(null);
+
+  const [partsSummary, setPartsSummary] = useState<VehiclePartsSummary>({
+    totalExtracted: 0,
+    publishedOnline: 0,
+    soldCount: 0,
+    reservedCount: 0,
+    draftCount: 0,
+    items: [],
+  });
+  const [uncataloguedGroups, setUncataloguedGroups] = useState<UncataloguedChecklistGroup[]>([]);
+  const [isLoadingParts, setIsLoadingParts] = useState(false);
+
+  const [inquiries, setInquiries] = useState<EnrichedVehiclePartInquiry[]>([]);
+  const [inquiriesSchemaMissing, setInquiriesSchemaMissing] = useState(false);
+  const [isLoadingInquiries, setIsLoadingInquiries] = useState(false);
+  const [replyTargetId, setReplyTargetId] = useState<string | null>(null);
+  const [replyText, setReplyText] = useState('');
+
+  const [isChangingShopStatus, setIsChangingShopStatus] = useState(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [conflictRemote, setConflictRemote] = useState<SellerVehicle | null>(null);
+
+  const loadVehicleDetails = useCallback(
+    async (v: SellerVehicle) => {
+      setIsLoadingMedia(true);
+      setIsLoadingParts(true);
+      setIsLoadingInquiries(true);
+
+      const [mediaRes, partsRes, inqRes] = await Promise.all([
+        fetchVehicleImages(v.id, v.photo_url, sellerId),
+        fetchVehiclePartsSummary(sellerId, v.id),
+        fetchSellerVehicleInquiries({ sellerId, vehicleId: v.id }),
+      ]);
+
+      setImages(mediaRes.data || []);
+      setSelectedImage((mediaRes.data && mediaRes.data[0]) || null);
+      setIsLoadingMedia(false);
+
+      setPartsSummary(partsRes.data);
+      setUncataloguedGroups(computeUncataloguedChecklist(partsRes.data.items));
+      setIsLoadingParts(false);
+
+      setInquiries(inqRes.data || []);
+      setInquiriesSchemaMissing(inqRes.schemaMissing);
+      setIsLoadingInquiries(false);
+
+      if (v.catalog_vehicle_id) {
+        setIsLoadingCatalog(true);
+        fetchCatalogVehicleById(v.catalog_vehicle_id)
+          .then((res) => setCatalogVehicle(res.data || null))
+          .finally(() => setIsLoadingCatalog(false));
+      } else {
+        setCatalogVehicle(null);
+      }
+    },
+    [sellerId]
+  );
 
   useEffect(() => {
-    if (!vehicle) return;
-
-    setIsCheckingParts(true);
-    checkVehicleLinkedParts(vehicle.id)
-      .then((res) => {
-        setLinkedPartsCount(res.count);
-      })
-      .catch(() => {
-        setLinkedPartsCount(null);
-      })
-      .finally(() => {
-        setIsCheckingParts(false);
-      });
-
-    if (vehicle.catalog_vehicle_id) {
-      setIsLoadingCatalog(true);
-      setCatalogError(null);
-      setCatalogVehicle(null);
-
-      fetchCatalogVehicleById(vehicle.catalog_vehicle_id)
-        .then((res) => {
-          if (res.error) {
-            setCatalogError(res.error);
-            setCatalogVehicle(null);
-          } else if (res.data) {
-            setCatalogVehicle(res.data);
-            setCatalogError(null);
-          } else {
-            setCatalogError('Record catalogo non trovato nel database centrale');
-            setCatalogVehicle(null);
-          }
-        })
-        .catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : 'Errore durante la verifica del catalogo';
-          setCatalogError(msg);
-          setCatalogVehicle(null);
-        })
-        .finally(() => {
-          setIsLoadingCatalog(false);
-        });
-    } else {
-      setCatalogVehicle(null);
-      setIsLoadingCatalog(false);
-      setCatalogError(null);
+    setCurrentVehicle(vehicle);
+    setStatusError(null);
+    setStatusNotice(null);
+    setConflictRemote(null);
+    setActiveTab('overview');
+    if (vehicle) {
+      loadVehicleDetails(vehicle);
     }
-  }, [vehicle]);
+  }, [vehicle, loadVehicleDetails]);
 
-  if (!vehicle) return null;
+  if (!currentVehicle) return null;
 
-  const statusObj = VEHICLE_STATUS_OPTIONS.find((s) => s.value === vehicle.status) || {
-    label: vehicle.status || 'Non specificato',
-    color: 'bg-slate-100 text-slate-700 border-slate-200',
+  const shopStatus = normalizeShopVehicleStatus(currentVehicle.shop_status);
+  const shopMeta =
+    SHOP_VEHICLE_STATUS_OPTIONS.find((o) => o.value === shopStatus) ||
+    SHOP_VEHICLE_STATUS_OPTIONS[0];
+  const yardStatusObj = VEHICLE_STATUS_OPTIONS.find((s) => s.value === currentVehicle.status) || {
+    label: currentVehicle.status || 'In lavorazione',
+  };
+  const safeShopPreview = buildPrivacySafeShopPayload(currentVehicle);
+  const mileage = extractVehicleMileage(currentVehicle);
+  const openInquiriesCount = inquiries.filter((i) =>
+    ['new', 'in_progress'].includes(normalizeInquiryStatus(i.status))
+  ).length;
+
+  const handleShopStatusTransition = async (
+    nextStatus: ShopVehicleStatus,
+    forceOverwrite = false
+  ) => {
+    setIsChangingShopStatus(true);
+    setStatusError(null);
+    setStatusNotice(null);
+    setConflictRemote(null);
+
+    const res = await updateVehicleShopPublicationStatus({
+      sellerId,
+      vehicleId: currentVehicle.id,
+      nextShopStatus: nextStatus,
+      expectedUpdatedAt: currentVehicle.updated_at,
+      forceOverwrite,
+    });
+
+    setIsChangingShopStatus(false);
+
+    if (res.conflictDetected) {
+      setConflictRemote(res.latestRemoteVehicle || null);
+      setStatusError(res.error || 'Conflitto di aggiornamento rilevato.');
+      return;
+    }
+
+    if (res.error || !res.data) {
+      setStatusError(res.error || 'Impossibile aggiornare stato Autopia Shop.');
+      return;
+    }
+
+    setCurrentVehicle(res.data);
+    onVehicleUpdated?.(res.data);
+    const label = SHOP_VEHICLE_STATUS_OPTIONS.find((s) => s.value === nextStatus)?.label || nextStatus;
+    setStatusNotice(`Stato vetrina aggiornato: "${label}".`);
+  };
+
+  const handleSaveInquiryReply = async (inq: EnrichedVehiclePartInquiry) => {
+    const res = await updateVehicleInquiryStatus({
+      sellerId,
+      inquiryId: inq.id,
+      status: 'replied',
+      sellerResponse: replyText,
+      notifyBuyerId: inq.buyer_id,
+      vehicleLabel: `${currentVehicle.make} ${currentVehicle.model}`,
+      requestedPartName: inq.requested_part_name,
+    });
+
+    if (res.error) {
+      setStatusError(res.error);
+      return;
+    }
+    setReplyTargetId(null);
+    setReplyText('');
+    const refreshed = await fetchSellerVehicleInquiries({ sellerId, vehicleId: currentVehicle.id });
+    setInquiries(refreshed.data || []);
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F1615]/60 backdrop-blur-[2px] select-none font-sans">
-      <div className="w-full max-w-2xl bg-white border border-[#DCE4E2] rounded-2xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden">
-        {/* Intestazione */}
+      <div className="w-full max-w-4xl bg-white border border-[#DCE4E2] rounded-2xl shadow-2xl flex flex-col max-h-[92vh] overflow-hidden">
+        {/* Header */}
         <div className="px-6 py-4 bg-[#121B1A] text-white border-b border-[#253331] flex items-center justify-between shrink-0">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-[#0A6256]/40 border border-[#198575]/40 text-[#5EEAD4] flex items-center justify-center">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-[#0A6256]/40 border border-[#198575]/40 text-[#5EEAD4] flex items-center justify-center shrink-0">
               <Car className="w-5 h-5" />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-base font-bold text-white">
-                  {vehicle.make} {vehicle.model}
+                <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-[#1B2C29] border border-[#2D4540] text-[#5EEAD4]">
+                  {getVehicleInternalCode(currentVehicle)}
+                </span>
+                <h2 className="text-base font-bold text-white truncate">
+                  {currentVehicle.make} {currentVehicle.model}
                 </h2>
-                <StatusBadge tone="brand">{statusObj.label}</StatusBadge>
+                <StatusBadge tone={shopMeta.tone}>{shopMeta.shortLabel}</StatusBadge>
               </div>
-              <p className="text-xs text-[#9AB0AC] mt-0.5">
-                {vehicle.version || 'Versione standard'} {vehicle.year ? `· Immatricolazione ${vehicle.year}` : ''}
+              <p className="text-xs text-[#9AB0AC] mt-0.5 truncate">
+                {currentVehicle.version || 'Versione non specificata'}
+                {currentVehicle.year ? ` · Anno ${currentVehicle.year}` : ''} · Stato piazzale:{' '}
+                {yardStatusObj.label}
               </p>
             </div>
           </div>
@@ -127,207 +266,661 @@ export const VehicleDetailsModal: React.FC<VehicleDetailsModalProps> = ({
           </button>
         </div>
 
-        {/* Contenuto */}
+        {/* Sub-Tabs */}
+        <div className="px-6 py-2.5 bg-[#F6F8F8] border-b border-[#DCE4E2] flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="inline-flex items-center gap-1 p-1 bg-[#E5ECEA] rounded-xl">
+            <button
+              type="button"
+              onClick={() => setActiveTab('overview')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                activeTab === 'overview' ? 'bg-[#121B1A] text-white' : 'text-[#455451]'
+              }`}
+            >
+              <Store className="w-3.5 h-3.5" />
+              <span>Scheda & Pubblicazione Shop</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('parts')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                activeTab === 'parts' ? 'bg-[#121B1A] text-white' : 'text-[#455451]'
+              }`}
+            >
+              <Package className="w-3.5 h-3.5" />
+              <span>Ricambi Associati ({partsSummary.totalExtracted})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('inquiries')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                activeTab === 'inquiries' ? 'bg-[#121B1A] text-white' : 'text-[#455451]'
+              }`}
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              <span>Richieste Clienti ({inquiries.length})</span>
+              {openInquiriesCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded bg-amber-600 text-white font-mono text-[10px]">
+                  {openInquiriesCount}
+                </span>
+              )}
+            </button>
+          </div>
+
+          <span className="text-[11px] font-mono text-[#5C6B68] tabular-nums">
+            Aggiornato: {new Date(currentVehicle.updated_at).toLocaleDateString('it-IT')}
+          </span>
+        </div>
+
+        {/* Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-5 text-xs">
-          {/* Stato Catalogo */}
-          <div className="bg-[#F7FAF9] p-4 rounded-xl border border-[#E2E8E7] space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-bold text-[#1A2322] flex items-center gap-1.5">
-                <DatabaseIcon className="w-3.5 h-3.5 text-[#074E44]" />
-                <span>Scheda Catalogo Autopia</span>
-              </span>
+          {statusError && (
+            <AlertBanner
+              tone="danger"
+              action={
+                conflictRemote ? (
+                  <div className="flex items-center gap-2">
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={() => {
+                        setCurrentVehicle(conflictRemote);
+                        setConflictRemote(null);
+                        setStatusError(null);
+                      }}
+                    >
+                      Ricarica remoto
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="danger"
+                      onClick={() =>
+                        handleShopStatusTransition(
+                          normalizeShopVehicleStatus(conflictRemote.shop_status),
+                          true
+                        )
+                      }
+                    >
+                      Forza sincronizzazione
+                    </Button>
+                  </div>
+                ) : undefined
+              }
+            >
+              {statusError}
+            </AlertBanner>
+          )}
+          {statusNotice && (
+            <AlertBanner tone="success" onDismiss={() => setStatusNotice(null)}>
+              {statusNotice}
+            </AlertBanner>
+          )}
 
-              {isLoadingCatalog && (
-                <span className="text-[11px] text-[#074E44] flex items-center gap-1 font-medium">
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                  <span>Verifica...</span>
-                </span>
-              )}
+          {/* TAB 1: PANORAMICA & PUBBLICAZIONE SHOP */}
+          {activeTab === 'overview' && (
+            <div className="space-y-5">
+              {/* Controllo Pubblicazione Autopia Shop */}
+              <div className="bg-[#F7FAF9] border border-[#C6DFDA] rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <Store className="w-4 h-4 text-[#074E44]" />
+                    <span className="font-bold text-[#131C1B]">Stato Autopia Shop:</span>
+                    <StatusBadge tone={shopMeta.tone}>{shopMeta.label}</StatusBadge>
+                  </div>
+                  <p className="text-[11px] text-[#566663]">{shopMeta.description}</p>
+                </div>
 
-              {!isLoadingCatalog && vehicle.catalog_vehicle_id && catalogVehicle && (
-                <StatusBadge tone="success">
-                  <CheckCircle2 className="w-3 h-3" />
-                  <span>Collegato al catalogo</span>
-                </StatusBadge>
-              )}
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {shopStatus !== 'published' && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      loading={isChangingShopStatus}
+                      onClick={() => handleShopStatusTransition('published')}
+                    >
+                      <PlayCircle className="w-3.5 h-3.5" />
+                      <span>
+                        {shopStatus === 'draft' ? 'Pubblica su Autopia Shop' : 'Ripubblica su Shop'}
+                      </span>
+                    </Button>
+                  )}
 
-              {!isLoadingCatalog && vehicle.catalog_vehicle_id && catalogError && (
-                <StatusBadge tone="warning">
-                  <AlertTriangle className="w-3 h-3" />
-                  <span>Verifica non disponibile</span>
-                </StatusBadge>
-              )}
+                  {shopStatus === 'published' && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={isChangingShopStatus}
+                      onClick={() => handleShopStatusTransition('unavailable')}
+                    >
+                      <PauseCircle className="w-3.5 h-3.5 text-amber-700" />
+                      <span>Sospendi temporaneamente</span>
+                    </Button>
+                  )}
 
-              {!isLoadingCatalog && !vehicle.catalog_vehicle_id && (
-                <StatusBadge tone="neutral">
-                  <Info className="w-3 h-3" />
-                  <span>Inserimento manuale</span>
-                </StatusBadge>
-              )}
-            </div>
+                  {shopStatus !== 'archived' && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      loading={isChangingShopStatus}
+                      onClick={() => handleShopStatusTransition('archived')}
+                      className="text-red-700 hover:bg-red-50"
+                    >
+                      <Archive className="w-3.5 h-3.5" />
+                      <span>Archivia</span>
+                    </Button>
+                  )}
+                </div>
+              </div>
 
-            {catalogVehicle && (
-              <div className="pt-2.5 border-t border-[#E2E8E7] grid grid-cols-2 sm:grid-cols-4 gap-3 text-[11px]">
-                <div>
-                  <span className="text-[#5C6B68] block">Produzione</span>
-                  <span className="text-[#1A2322] font-mono font-semibold tabular-nums">
-                    {catalogVehicle.year_from || '—'} – {catalogVehicle.year_to || 'in corso'}
+              {/* Galleria Fotografica Veicolo */}
+              <div className="bg-white border border-[#DCE4E2] rounded-xl p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-[#131C1B] flex items-center gap-1.5">
+                    <Camera className="w-4 h-4 text-[#074E44]" />
+                    <span>Galleria Fotografica Veicolo ({images.length})</span>
                   </span>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => {
+                      onClose();
+                      onEdit(currentVehicle);
+                    }}
+                  >
+                    <Edit2 className="w-3 h-3" />
+                    <span>Gestisci foto</span>
+                  </Button>
                 </div>
-                <div>
-                  <span className="text-[#5C6B68] block">Serie</span>
-                  <span className="text-[#1A2322] font-semibold">{catalogVehicle.generation || '—'}</span>
+
+                {isLoadingMedia ? (
+                  <div className="py-6 flex items-center justify-center gap-2 text-[#5C6B68]">
+                    <Loader2 className="w-4 h-4 animate-spin text-[#074E44]" />
+                    <span>Caricamento galleria...</span>
+                  </div>
+                ) : images.length === 0 ? (
+                  <p className="text-[11px] text-[#5C6B68] py-2">
+                    Nessuna fotografia associata. Carica viste anteriori, posteriori, laterali, vano motore o interni dalla modifica scheda.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                    {selectedImage && (
+                      <div className="md:col-span-7 relative rounded-xl overflow-hidden bg-[#F2F5F4] border border-[#E2E8E7] h-56">
+                        <img
+                          src={selectedImage.url}
+                          alt={selectedImage.caption || `${currentVehicle.make} ${currentVehicle.model}`}
+                          className="w-full h-full object-cover"
+                        />
+                        <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between bg-[#121B1A]/80 backdrop-blur-xs text-white px-3 py-1.5 rounded-lg text-[11px]">
+                          <span className="font-semibold">
+                            {VEHICLE_IMAGE_CATEGORIES.find((c) => c.value === selectedImage.category)?.label ||
+                              'Dettaglio'}
+                          </span>
+                          {selectedImage.caption && (
+                            <span className="truncate max-w-[60%] text-[#CDE0DC]">
+                              {selectedImage.caption}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="md:col-span-5 grid grid-cols-3 gap-2 content-start">
+                      {images.map((img) => (
+                        <button
+                          key={img.id}
+                          type="button"
+                          onClick={() => setSelectedImage(img)}
+                          className={`relative h-16 rounded-lg overflow-hidden border cursor-pointer ${
+                            selectedImage?.id === img.id
+                              ? 'border-[#074E44] ring-2 ring-[#074E44]/30'
+                              : 'border-[#DCE4E2]'
+                          }`}
+                        >
+                          <img src={img.url} alt="" className="w-full h-full object-cover" />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Dati Pubblici Shop vs Dati Riservati */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="bg-white border border-[#DCE4E2] rounded-xl p-4 space-y-3">
+                  <div className="flex items-center justify-between border-b border-[#EEF2F1] pb-2">
+                    <span className="font-bold text-[#074E44] flex items-center gap-1.5">
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>Dati Esposti su Autopia Shop</span>
+                    </span>
+                    <StatusBadge tone="success">Senza targa / VIN</StatusBadge>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5 text-[11px]">
+                    <div>
+                      <span className="text-[#5C6B68] block">Motorizzazione</span>
+                      <span className="font-mono font-semibold text-[#131C1B]">
+                        {safeShopPreview.engine || '—'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[#5C6B68] block">Cilindrata</span>
+                      <span className="font-semibold text-[#131C1B]">
+                        {safeShopPreview.displacement || '—'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[#5C6B68] block">Alimentazione</span>
+                      <span className="font-semibold text-[#131C1B]">
+                        {safeShopPreview.fuel_type || '—'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[#5C6B68] block">Potenza / Cambio</span>
+                      <span className="font-semibold text-[#131C1B]">
+                        {safeShopPreview.power || '—'}{' '}
+                        {safeShopPreview.transmission ? `· ${safeShopPreview.transmission}` : ''}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[#5C6B68] block">Chilometraggio</span>
+                      <span className="font-mono font-semibold text-[#131C1B]">
+                        {mileage !== null ? `${mileage.toLocaleString('it-IT')} km` : '—'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[#5C6B68] block">Colore / Carrozzeria</span>
+                      <span className="font-semibold text-[#131C1B]">
+                        {safeShopPreview.color || '—'}{' '}
+                        {safeShopPreview.body_style ? `· ${safeShopPreview.body_style}` : ''}
+                      </span>
+                    </div>
+                  </div>
+
+                  {safeShopPreview.public_description && (
+                    <div className="pt-2 border-t border-[#EEF2F1]">
+                      <span className="text-[11px] font-semibold text-[#334441] block mb-1">
+                        Descrizione pubblica clienti
+                      </span>
+                      <p className="text-[11px] text-[#455451] bg-[#F7FAF9] p-2.5 rounded-lg border border-[#E2E8E7] whitespace-pre-line">
+                        {safeShopPreview.public_description}
+                      </p>
+                    </div>
+                  )}
                 </div>
-                <div>
-                  <span className="text-[#5C6B68] block">Motore</span>
-                  <span className="text-[#1A2322] font-mono font-semibold">{catalogVehicle.engine || '—'}</span>
+
+                {/* Dati Riservati Interni */}
+                <div className="bg-[#FAFBFB] border border-[#DCE4E2] rounded-xl p-4 space-y-3">
+                  <div className="flex items-center justify-between border-b border-[#EEF2F1] pb-2">
+                    <span className="font-bold text-[#131C1B] flex items-center gap-1.5">
+                      <Lock className="w-4 h-4 text-amber-700" />
+                      <span>Dati Riservati Interni (Solo Sede)</span>
+                    </span>
+                    <StatusBadge tone="neutral">Mai su Shop</StatusBadge>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5 text-[11px]">
+                    <div>
+                      <span className="text-[#5C6B68] block">Targa</span>
+                      <span className="font-mono font-bold text-[#074E44]">
+                        {currentVehicle.plate || 'Non inserita'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[#5C6B68] block">Telaio VIN</span>
+                      <span className="font-mono text-[#131C1B] break-all">
+                        {currentVehicle.vin || 'Non inserito'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <Calendar className="w-3.5 h-3.5 text-[#074E44]" />
+                      <div>
+                        <span className="text-[#5C6B68] block">Ingresso</span>
+                        <span className="font-semibold text-[#131C1B]">
+                          {currentVehicle.arrival_date
+                            ? new Date(currentVehicle.arrival_date).toLocaleDateString('it-IT')
+                            : '—'}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <MapPin className="w-3.5 h-3.5 text-[#074E44]" />
+                      <div>
+                        <span className="text-[#5C6B68] block">Piazzale</span>
+                        <span className="font-semibold text-[#131C1B]">
+                          {currentVehicle.location || 'Non assegnato'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Catalogo collegato */}
+                  <div className="pt-2 border-t border-[#E2E8E7] text-[11px]">
+                    <span className="font-semibold text-[#334441] flex items-center gap-1 mb-1">
+                      <DatabaseIcon className="w-3.5 h-3.5 text-[#074E44]" />
+                      <span>Riferimento Catalogo Centrale</span>
+                    </span>
+                    {isLoadingCatalog ? (
+                      <span className="text-[#5C6B68]">Verifica...</span>
+                    ) : catalogVehicle ? (
+                      <span className="text-[#074E44] font-medium">
+                        {catalogVehicle.make} {catalogVehicle.model} {catalogVehicle.version || ''} (ID{' '}
+                        {catalogVehicle.id.slice(0, 8)})
+                      </span>
+                    ) : (
+                      <span className="text-[#5C6B68]">Scheda registrata manualmente senza blocco catalogo</span>
+                    )}
+                  </div>
+
+                  {currentVehicle.notes && (
+                    <div className="pt-2 border-t border-[#E2E8E7]">
+                      <span className="text-[11px] font-semibold text-[#334441] block mb-1">
+                        Note operative interne
+                      </span>
+                      <p className="text-[11px] text-[#455451] bg-white p-2.5 rounded-lg border border-[#E2E8E7]">
+                        {currentVehicle.notes}
+                      </p>
+                    </div>
+                  )}
                 </div>
-                <div>
-                  <span className="text-[#5C6B68] block">Potenza / Cambio</span>
-                  <span className="text-[#1A2322] font-semibold">
-                    {catalogVehicle.power || '—'}{' '}
-                    {catalogVehicle.transmission ? `(${catalogVehicle.transmission})` : ''}
-                  </span>
-                </div>
               </div>
-            )}
-
-            {catalogError && (
-              <p className="text-[11px] text-amber-800 leading-relaxed pt-2 border-t border-[#E2E8E7]">
-                {catalogError}. Il riferimento tecnico del veicolo rimane salvato.
-              </p>
-            )}
-
-            {!vehicle.catalog_vehicle_id && (
-              <p className="text-[11px] text-[#5C6B68] leading-relaxed pt-2 border-t border-[#E2E8E7]">
-                Questo veicolo non è ancora collegato a una scheda del catalogo centrale. Usa &quot;Modifica dati&quot; per abbinarlo.
-              </p>
-            )}
-          </div>
-
-          {/* Targa e Telaio */}
-          <div className="grid grid-cols-2 gap-3 bg-[#F7FAF9] p-4 rounded-xl border border-[#E2E8E7]">
-            <div>
-              <span className="text-[11px] font-medium text-[#5C6B68] block mb-0.5">
-                Targa
-              </span>
-              <span className="font-mono text-sm font-bold text-[#074E44] tracking-wider">
-                {vehicle.plate || 'Non inserita'}
-              </span>
-            </div>
-            <div>
-              <span className="text-[11px] font-medium text-[#5C6B68] block mb-0.5">
-                Numero di telaio (VIN)
-              </span>
-              <span className="font-mono text-xs text-[#1A2322] tracking-wider break-all">
-                {vehicle.vin || 'Non inserito'}
-              </span>
-            </div>
-          </div>
-
-          {/* Specifiche Meccaniche */}
-          <div className="space-y-2">
-            <h3 className="text-xs font-bold text-[#1A2322]">Specifiche tecniche</h3>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 bg-white p-4 rounded-xl border border-[#E2E8E7]">
-              <div>
-                <span className="text-[#5C6B68] block text-[11px]">Alimentazione</span>
-                <span className="text-[#1A2322] font-semibold">{vehicle.fuel_type || '—'}</span>
-              </div>
-              <div>
-                <span className="text-[#5C6B68] block text-[11px]">Codice motore</span>
-                <span className="text-[#1A2322] font-mono font-semibold">{vehicle.engine || '—'}</span>
-              </div>
-              <div>
-                <span className="text-[#5C6B68] block text-[11px]">Potenza</span>
-                <span className="text-[#1A2322] font-semibold">{vehicle.power || '—'}</span>
-              </div>
-              <div>
-                <span className="text-[#5C6B68] block text-[11px]">Cambio</span>
-                <span className="text-[#1A2322] font-semibold">{vehicle.transmission || '—'}</span>
-              </div>
-              <div>
-                <span className="text-[#5C6B68] block text-[11px]">Carrozzeria</span>
-                <span className="text-[#1A2322] font-semibold">{vehicle.body_style || '—'}</span>
-              </div>
-              <div>
-                <span className="text-[#5C6B68] block text-[11px]">Serie</span>
-                <span className="text-[#1A2322] font-semibold">{vehicle.generation || '—'}</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Ubicazione e Accettazione */}
-          <div className="grid grid-cols-2 gap-3 bg-white p-4 rounded-xl border border-[#E2E8E7]">
-            <div className="flex items-center gap-2.5">
-              <Calendar className="w-4 h-4 text-[#074E44] shrink-0" />
-              <div>
-                <span className="text-[#5C6B68] block text-[11px]">Data ingresso</span>
-                <span className="text-[#1A2322] font-semibold tabular-nums">
-                  {vehicle.arrival_date
-                    ? new Date(vehicle.arrival_date).toLocaleDateString('it-IT')
-                    : 'Non specificata'}
-                </span>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2.5">
-              <MapPin className="w-4 h-4 text-[#074E44] shrink-0" />
-              <div>
-                <span className="text-[#5C6B68] block text-[11px]">Settore / Piazzale</span>
-                <span className="text-[#1A2322] font-semibold">
-                  {vehicle.location || 'Non assegnato'}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          {/* Ricambi Collegati */}
-          <div className="bg-[#EAF3F1]/50 p-4 rounded-xl border border-[#C6DFDA] flex items-center justify-between gap-3">
-            <div className="space-y-0.5">
-              <div className="flex items-center gap-2 text-[#1A2322] font-bold">
-                <Package className="w-4 h-4 text-[#074E44]" />
-                <span>Ricambi collegati a magazzino</span>
-              </div>
-              <p className="text-[11px] text-[#5C6B68]">
-                I ricambi estratti da questo veicolo ereditano automaticamente le compatibilità.
-              </p>
-            </div>
-            <StatusBadge tone="brand">
-              {isCheckingParts ? 'Verifica...' : `${linkedPartsCount ?? 0} ricambi`}
-            </StatusBadge>
-          </div>
-
-          {vehicle.notes && (
-            <div className="space-y-1.5">
-              <span className="text-xs font-semibold text-[#2E3C3A] block">Note operative</span>
-              <p className="bg-[#F7FAF9] p-3 rounded-xl border border-[#E2E8E7] text-[#374845] leading-relaxed">
-                {vehicle.notes}
-              </p>
             </div>
           )}
 
-          {vehicle.photo_url && (
-            <div className="space-y-1">
-              <span className="text-xs font-semibold text-[#2E3C3A] block">Fotografia</span>
-              <a
-                href={vehicle.photo_url}
-                target="_blank"
-                rel="noreferrer"
-                className="text-[#074E44] hover:underline inline-flex items-center gap-1 font-mono text-[11px]"
-              >
-                <span className="truncate max-w-md">{vehicle.photo_url}</span>
-                <ExternalLink className="w-3 h-3 shrink-0" />
-              </a>
+          {/* TAB 2: RICAMBI ASSOCIATI & DA CATALOGARE */}
+          {activeTab === 'parts' && (
+            <div className="space-y-5">
+              {/* Riepilogo numerico */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="bg-[#F7FAF9] border border-[#DCE4E2] rounded-xl p-3">
+                  <div className="text-[11px] font-semibold text-[#566663]">Ricambi estratti</div>
+                  <div className="text-xl font-extrabold font-mono text-[#131C1B] mt-1">
+                    {partsSummary.totalExtracted}
+                  </div>
+                </div>
+                <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3">
+                  <div className="text-[11px] font-semibold text-emerald-800">Pubblicati online</div>
+                  <div className="text-xl font-extrabold font-mono text-emerald-700 mt-1">
+                    {partsSummary.publishedOnline}
+                  </div>
+                </div>
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                  <div className="text-[11px] font-semibold text-slate-700">Venduti</div>
+                  <div className="text-xl font-extrabold font-mono text-slate-900 mt-1">
+                    {partsSummary.soldCount}
+                  </div>
+                </div>
+                <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-3">
+                  <div className="text-[11px] font-semibold text-amber-800">Bozze / Riservati</div>
+                  <div className="text-xl font-extrabold font-mono text-amber-700 mt-1">
+                    {partsSummary.draftCount + partsSummary.reservedCount}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-bold text-[#131C1B]">
+                  Ricambi già estratti da questo esemplare
+                </h3>
+                <div className="flex items-center gap-2">
+                  {onAddSinglePart && (
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => {
+                        onClose();
+                        onAddSinglePart(currentVehicle);
+                      }}
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Aggiungi singolo ricambio</span>
+                    </Button>
+                  )}
+                  {onExtractParts && (
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      onClick={() => {
+                        onClose();
+                        onExtractParts(currentVehicle);
+                      }}
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Estrai ricambi in blocco</span>
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              {isLoadingParts ? (
+                <div className="py-6 flex items-center justify-center gap-2 text-[#5C6B68]">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#074E44]" />
+                  <span>Caricamento ricambi collegati...</span>
+                </div>
+              ) : partsSummary.items.length === 0 ? (
+                <div className="p-4 bg-[#FAFBFB] border border-dashed border-[#CEDAD7] rounded-xl text-center text-[#5C6B68]">
+                  Nessun ricambio singolo ancora estratto da questo veicolo. Il veicolo può comunque restare pubblicato come fonte di ricambi su richiesta.
+                </div>
+              ) : (
+                <div className="border border-[#DCE4E2] rounded-xl overflow-hidden">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead>
+                      <tr className="bg-[#F4F7F6] border-b border-[#DCE4E2] text-[10.5px] font-bold text-[#52625F] uppercase">
+                        <th className="py-2.5 px-3">Ricambio</th>
+                        <th className="py-2.5 px-3">OEM / Codice</th>
+                        <th className="py-2.5 px-3">Prezzo</th>
+                        <th className="py-2.5 px-3">Q.tà / Venduti</th>
+                        <th className="py-2.5 px-3">Stato</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#EEF2F1]">
+                      {partsSummary.items.map((item) => (
+                        <tr key={item.id} className="hover:bg-[#F7FAF9]">
+                          <td className="py-2.5 px-3 font-semibold text-[#131C1B]">{item.title}</td>
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-[#5C6B68]">
+                            {item.oem_code || item.internal_code || '—'}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-[#074E44]">
+                            {item.price > 0 ? `€ ${Number(item.price).toFixed(2)}` : 'Bozza'}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono tabular-nums">
+                            {item.quantity} disp. / {item.sold_quantity} vend.
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <StatusBadge
+                              tone={
+                                item.status === 'available'
+                                  ? 'success'
+                                  : item.status === 'sold'
+                                  ? 'neutral'
+                                  : item.status === 'reserved'
+                                  ? 'warning'
+                                  : 'danger'
+                              }
+                            >
+                              {item.status === 'available'
+                                ? 'Online'
+                                : item.status === 'sold'
+                                ? 'Venduto'
+                                : item.status === 'reserved'
+                                ? 'Riservato'
+                                : 'Bozza offline'}
+                            </StatusBadge>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {/* Componenti ancora da catalogare */}
+              <div className="bg-[#FAFBFB] border border-[#DCE4E2] rounded-xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-bold text-[#131C1B]">
+                    <ClipboardList className="w-4 h-4 text-[#074E44]" />
+                    <span>Componenti ancora da catalogare (Checklist operativa)</span>
+                  </div>
+                  <StatusBadge tone="neutral">Promemoria interno · Non esposto su Shop</StatusBadge>
+                </div>
+
+                <AlertBanner tone="info">
+                  Questa lista serve solo come promemoria interno per il demolitore e{' '}
+                  <strong>non crea annunci automatici né dichiara questi componenti disponibili</strong> ai clienti su Autopia Shop.
+                </AlertBanner>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-60 overflow-y-auto pr-1">
+                  {uncataloguedGroups.map((grp) => (
+                    <div
+                      key={grp.categoryId}
+                      className="bg-white border border-[#E2E8E7] rounded-lg p-3 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between text-[11px] font-bold text-[#074E44]">
+                        <span>{grp.categoryName}</span>
+                        <span className="text-[#5C6B68] font-mono">
+                          {grp.remainingItems.length} da catalogare
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {grp.remainingItems.slice(0, 6).map((rem) => (
+                          <button
+                            key={rem.id}
+                            type="button"
+                            onClick={() => {
+                              if (onAddSinglePart) {
+                                onClose();
+                                onAddSinglePart(currentVehicle, rem.name);
+                              }
+                            }}
+                            title="Cataloga manualmente questo componente"
+                            className="px-2 py-0.5 rounded bg-[#F4F7F6] hover:bg-[#EAF3F1] border border-[#DCE4E2] text-[11px] text-[#334441] hover:text-[#074E44] cursor-pointer"
+                          >
+                            + {rem.name}
+                          </button>
+                        ))}
+                        {grp.remainingItems.length > 6 && (
+                          <span className="text-[10px] text-[#667774] self-center">
+                            +{grp.remainingItems.length - 6} altri
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: RICHIESTE CLIENTI SUL VEICOLO */}
+          {activeTab === 'inquiries' && (
+            <div className="space-y-3">
+              {inquiriesSchemaMissing ? (
+                <AlertBanner tone="info">
+                  Esegui la migrazione SQL <span className="font-mono">donor_vehicles_migration.sql</span> su Supabase per attivare la ricezione delle richieste clienti sui veicoli completi.
+                </AlertBanner>
+              ) : isLoadingInquiries ? (
+                <div className="py-6 flex items-center justify-center gap-2 text-[#5C6B68]">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#074E44]" />
+                  <span>Caricamento richieste clienti...</span>
+                </div>
+              ) : inquiries.length === 0 ? (
+                <div className="p-6 bg-[#FAFBFB] border border-dashed border-[#CEDAD7] rounded-xl text-center text-[#5C6B68]">
+                  Nessuna richiesta inviata dai clienti per questo veicolo su Autopia Shop.
+                </div>
+              ) : (
+                inquiries.map((inq) => {
+                  const st = normalizeInquiryStatus(inq.status);
+                  const meta =
+                    VEHICLE_INQUIRY_STATUS_OPTIONS.find((s) => s.value === st) ||
+                    VEHICLE_INQUIRY_STATUS_OPTIONS[0];
+                  return (
+                    <div
+                      key={inq.id}
+                      className="bg-[#FAFBFB] border border-[#DCE4E2] rounded-xl p-3.5 space-y-2"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <StatusBadge tone={meta.tone}>{meta.label}</StatusBadge>
+                          <span className="font-bold text-[#131C1B]">{inq.requested_part_name}</span>
+                        </div>
+                        <span className="text-[11px] font-mono text-[#667774]">
+                          {new Date(inq.created_at).toLocaleDateString('it-IT')}
+                        </span>
+                      </div>
+
+                      {inq.requested_part_notes && (
+                        <p className="text-[11px] text-[#374845]">{inq.requested_part_notes}</p>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#455451]">
+                        <span>
+                          {inq.requester_name} · <span className="font-mono">{inq.requester_email}</span>
+                          {inq.requester_phone ? ` · ${inq.requester_phone}` : ''}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            onClick={() => {
+                              setReplyTargetId(replyTargetId === inq.id ? null : inq.id);
+                              setReplyText(inq.seller_response || '');
+                            }}
+                          >
+                            Rispondi
+                          </Button>
+                          {onAddSinglePart && (
+                            <Button
+                              size="xs"
+                              variant="primary"
+                              onClick={() => {
+                                onClose();
+                                onAddSinglePart(currentVehicle, inq.requested_part_name);
+                              }}
+                            >
+                              Cataloga pezzo
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+
+                      {replyTargetId === inq.id && (
+                        <div className="pt-2 space-y-2 border-t border-[#E2E8E7]">
+                          <textarea
+                            rows={2}
+                            value={replyText}
+                            onChange={(e) => setReplyText(e.target.value)}
+                            placeholder="Esito verifica e disponibilità..."
+                            className={uiClasses.textarea}
+                          />
+                          <div className="flex justify-end gap-2">
+                            <Button size="xs" variant="ghost" onClick={() => setReplyTargetId(null)}>
+                              Annulla
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="primary"
+                              disabled={!replyText.trim()}
+                              onClick={() => handleSaveInquiryReply(inq)}
+                            >
+                              Invia risposta
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
             </div>
           )}
         </div>
 
-        {/* Footer Azioni */}
+        {/* Footer */}
         <div className="px-6 py-3.5 bg-[#FAFBFB] border-t border-[#E2E8E7] flex flex-wrap items-center justify-between gap-2 shrink-0">
           <Button
             variant="ghost"
             size="sm"
-            onClick={() => onDelete(vehicle)}
+            onClick={() => onDelete(currentVehicle)}
             className="text-red-600 hover:bg-red-50 hover:text-red-700"
           >
             <Trash2 className="w-3.5 h-3.5" />
@@ -341,11 +934,11 @@ export const VehicleDetailsModal: React.FC<VehicleDetailsModalProps> = ({
                 size="sm"
                 onClick={() => {
                   onClose();
-                  onExtractParts(vehicle);
+                  onExtractParts(currentVehicle);
                 }}
               >
                 <Package className="w-3.5 h-3.5" />
-                <span>Recupera ricambi</span>
+                <span>Estrai ricambi</span>
               </Button>
             )}
 
@@ -354,11 +947,11 @@ export const VehicleDetailsModal: React.FC<VehicleDetailsModalProps> = ({
               size="sm"
               onClick={() => {
                 onClose();
-                onEdit(vehicle);
+                onEdit(currentVehicle);
               }}
             >
               <Edit2 className="w-3.5 h-3.5" />
-              <span>Modifica dati</span>
+              <span>Modifica scheda</span>
             </Button>
 
             <Button variant="secondary" size="sm" onClick={onClose}>

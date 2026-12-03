@@ -208,19 +208,28 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             v.make.toLowerCase().includes(q) ||
             v.model.toLowerCase().includes(q) ||
             (v.plate && v.plate.toLowerCase().includes(q)) ||
-            (v.vin && v.vin.toLowerCase().includes(q))
+            (v.vin && v.vin.toLowerCase().includes(q)) ||
+            (v.internal_code && v.internal_code.toLowerCase().includes(q))
         )
         .slice(0, 5);
 
       for (const v of matchedVehicles) {
+        const shopTag =
+          v.shop_status === 'published'
+            ? 'Shop Online'
+            : v.shop_status === 'unavailable'
+            ? 'Shop Sospeso'
+            : v.shop_status === 'archived'
+            ? 'Archiviato'
+            : 'In lavorazione';
         list.push({
           id: `veh-${v.id}`,
           group: 'Veicoli Piazzale',
           title: `${v.make} ${v.model}${v.year ? ` (${v.year})` : ''}`,
-          subtitle: `${v.plate ? `Targa ${v.plate}` : 'Senza targa'}${
-            v.vin ? ` · VIN ${v.vin}` : ''
-          }`,
-          badge: v.status,
+          subtitle: `${v.internal_code ? `${v.internal_code} · ` : ''}${
+            v.plate ? `Targa ${v.plate}` : 'Senza targa'
+          }${v.vin ? ` · VIN ${v.vin}` : ''}`,
+          badge: `${v.status} · ${shopTag}`,
           icon: <Car className="w-4 h-4" />,
           execute: () => onSelectSection('vehicles'),
         });
