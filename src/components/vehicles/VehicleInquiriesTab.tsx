@@ -39,6 +39,7 @@ interface VehicleInquiriesTabProps {
   inquiries: EnrichedVehiclePartInquiry[];
   isLoading: boolean;
   schemaMissing: boolean;
+  schemaMissingReason?: string | null;
   error: string | null;
   onRefresh: () => void;
   onOpenVehicle?: (vehicleId: string) => void;
@@ -51,6 +52,7 @@ export const VehicleInquiriesTab: React.FC<VehicleInquiriesTabProps> = ({
   inquiries,
   isLoading,
   schemaMissing,
+  schemaMissingReason,
   error,
   onRefresh,
   onOpenVehicle,
@@ -152,13 +154,22 @@ export const VehicleInquiriesTab: React.FC<VehicleInquiriesTabProps> = ({
         tone="info"
         title="Tabella richieste veicoli completi in attesa di attivazione SQL"
         action={
-          <Button size="xs" variant="secondary" onClick={onRefresh}>
+          <Button size="xs" variant="secondary" onClick={onRefresh} loading={isLoading}>
             Verifica ora
           </Button>
         }
       >
-        Per ricevere e gestire le richieste ricambi inviate dai clienti sui veicoli completi pubblicati su Autopia Shop, esegui lo script{' '}
-        <span className="font-mono font-semibold">donor_vehicles_migration.sql</span> nel progetto Supabase.
+        <div className="space-y-1.5">
+          <p>
+            Per ricevere e gestire le richieste ricambi inviate dai clienti sui veicoli completi pubblicati su Autopia Shop, esegui la versione aggiornata dello script{' '}
+            <span className="font-mono font-semibold">donor_vehicles_migration.sql</span> nel progetto Supabase e poi clicca su &ldquo;Verifica ora&rdquo;.
+          </p>
+          {schemaMissingReason && (
+            <p className="text-[11px] font-mono opacity-80">
+              Dettaglio rilevato: {schemaMissingReason}
+            </p>
+          )}
+        </div>
       </AlertBanner>
     );
   }

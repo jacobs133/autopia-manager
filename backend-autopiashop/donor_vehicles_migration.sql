@@ -199,14 +199,271 @@ CREATE TRIGGER trg_zz_sync_seller_vehicle_shop_fields
 
 -- ------------------------------------------------------------------------------
 -- 2. ESTENSIONE NON DISTRUTTIVA SU `public.seller_vehicle_images`
---    Mantiene integralmente colonne (`is_primary`, `category` ITA), policy e trigger Shop.
+--    Crea la tabella SOLO se assente (es. DB senza migrazione Shop completa),
+--    altrimenti mantiene integralmente colonne (`is_primary`, `category` ITA), policy e trigger Shop.
 -- ------------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.seller_vehicle_images (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  seller_vehicle_id UUID NOT NULL REFERENCES public.seller_vehicles(id) ON DELETE CASCADE,
+  url TEXT NOT NULL,
+  storage_path TEXT NULL,
+  category TEXT NOT NULL DEFAULT 'altro',
+  position INTEGER NOT NULL DEFAULT 0,
+  is_primary BOOLEAN NOT NULL DEFAULT false,
+  caption VARCHAR(255) NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 ALTER TABLE public.seller_vehicle_images
   ADD COLUMN IF NOT EXISTS caption VARCHAR(255);
 
+CREATE INDEX IF NOT EXISTS idx_seller_vehicle_images_vehicle
+  ON public.seller_vehicle_images(seller_vehicle_id, position, created_at);
+
+ALTER TABLE public.seller_vehicle_images ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname = 'public' AND tablename = 'seller_vehicle_images'
+  ) THEN
+    CREATE POLICY "Public read seller vehicle images"
+      ON public.seller_vehicle_images
+      FOR SELECT
+      TO anon, authenticated
+      USING (
+        EXISTS (
+          SELECT 1 FROM public.seller_vehicles sv
+          WHERE sv.id = seller_vehicle_id
+            AND (
+              sv.status = 'pubblicato'
+              OR sv.shop_status = 'published'
+              OR public.is_approved_seller(sv.seller_id, auth.uid())
+              OR public.has_role(auth.uid(), 'admin'::public.app_role)
+            )
+        )
+      );
+
+    CREATE POLICY "Sellers manage own vehicle images"
+      ON public.seller_vehicle_images
+      FOR ALL
+      TO authenticated
+      USING (
+        EXISTS (
+          SELECT 1 FROM public.seller_vehicles sv
+          WHERE sv.id = seller_vehicle_id
+            AND (
+              public.is_approved_seller(sv.seller_id, auth.uid())
+              OR public.has_role(auth.uid(), 'admin'::public.app_role)
+            )
+        )
+      )
+      WITH CHECK (
+        EXISTS (
+          SELECT 1 FROM public.seller_vehicles sv
+          WHERE sv.id = seller_vehicle_id
+            AND (
+              public.is_approved_seller(sv.seller_id, auth.uid())
+              OR public.has_role(auth.uid(), 'admin'::public.app_role)
+            )
+        )
+      );
+  END IF;
+END $$;
+
 
 -- ------------------------------------------------------------------------------
--- 3. SUPABASE STORAGE BUCKET `vehicle-images` & POLICY DI ACCESSO
+-- 3. TABELLA & POLICY NON DISTRUTTIVE PER `public.vehicle_part_inquiries`
+--    Se già creata dalla migrazione Autopia Shop, preserva integralmente dati,
+--    vincoli e policy esistenti; altrimenti la crea con lo schema identico condiviso.
+-- ------------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.vehicle_part_inquiries (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  seller_vehicle_id UUID NOT NULL REFERENCES public.seller_vehicles(id) ON DELETE CASCADE,
+  seller_id UUID NOT NULL REFERENCES public.seller_profiles(id) ON DELETE CASCADE,
+  buyer_id UUID NULL REFERENCES auth.users(id) ON DELETE SET NULL,
+  customer_name TEXT NOT NULL,
+  customer_email TEXT NOT NULL,
+  customer_phone TEXT NULL,
+  part_name TEXT NOT NULL,
+  part_position TEXT NULL,
+  additional_notes TEXT NULL,
+  status TEXT NOT NULL DEFAULT 'nuova',
+  seller_response TEXT NULL,
+  linked_inventory_id UUID NULL REFERENCES public.inventories(id) ON DELETE SET NULL,
+  responded_at TIMESTAMPTZ NULL,
+  responded_by UUID NULL REFERENCES auth.users(id) ON DELETE SET NULL,
+  vehicle_make TEXT NULL,
+  vehicle_model TEXT NULL,
+  vehicle_year INTEGER NULL,
+  vehicle_engine TEXT NULL,
+  version_num INTEGER NOT NULL DEFAULT 1,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.vehicle_part_inquiries
+  ADD COLUMN IF NOT EXISTS buyer_id UUID,
+  ADD COLUMN IF NOT EXISTS customer_phone TEXT,
+  ADD COLUMN IF NOT EXISTS part_position TEXT,
+  ADD COLUMN IF NOT EXISTS additional_notes TEXT,
+  ADD COLUMN IF NOT EXISTS seller_response TEXT,
+  ADD COLUMN IF NOT EXISTS linked_inventory_id UUID,
+  ADD COLUMN IF NOT EXISTS responded_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS responded_by UUID,
+  ADD COLUMN IF NOT EXISTS vehicle_make TEXT,
+  ADD COLUMN IF NOT EXISTS vehicle_model TEXT,
+  ADD COLUMN IF NOT EXISTS vehicle_year INTEGER,
+  ADD COLUMN IF NOT EXISTS vehicle_engine TEXT,
+  ADD COLUMN IF NOT EXISTS version_num INTEGER NOT NULL DEFAULT 1,
+  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.vehicle_part_inquiries'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) ILIKE '%status%'
+  ) THEN
+    ALTER TABLE public.vehicle_part_inquiries
+      ADD CONSTRAINT vehicle_part_inquiries_status_valid
+      CHECK (status IN ('nuova', 'in_gestione', 'risposta_inviata', 'chiusa'));
+  END IF;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_vehicle_part_inquiries_seller_status
+  ON public.vehicle_part_inquiries(seller_id, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_vehicle_part_inquiries_vehicle
+  ON public.vehicle_part_inquiries(seller_vehicle_id, created_at DESC);
+
+ALTER TABLE public.vehicle_part_inquiries ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname = 'public' AND tablename = 'vehicle_part_inquiries'
+  ) THEN
+    CREATE POLICY "Sellers and admins read own vehicle inquiries"
+      ON public.vehicle_part_inquiries
+      FOR SELECT
+      TO authenticated
+      USING (
+        public.is_approved_seller(seller_id, auth.uid())
+        OR public.has_role(auth.uid(), 'admin'::public.app_role)
+        OR buyer_id = auth.uid()
+      );
+
+    CREATE POLICY "Sellers and admins update own vehicle inquiries"
+      ON public.vehicle_part_inquiries
+      FOR UPDATE
+      TO authenticated
+      USING (
+        public.is_approved_seller(seller_id, auth.uid())
+        OR public.has_role(auth.uid(), 'admin'::public.app_role)
+      )
+      WITH CHECK (
+        public.is_approved_seller(seller_id, auth.uid())
+        OR public.has_role(auth.uid(), 'admin'::public.app_role)
+      );
+
+    CREATE POLICY "Authenticated buyers create vehicle inquiries"
+      ON public.vehicle_part_inquiries
+      FOR INSERT
+      TO authenticated
+      WITH CHECK (buyer_id IS NULL OR buyer_id = auth.uid());
+  END IF;
+END $$;
+
+-- Crea la RPC `respond_vehicle_part_inquiry` SOLO se non già presente da Autopia Shop
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname = 'respond_vehicle_part_inquiry'
+  ) THEN
+    EXECUTE $fn$
+      CREATE FUNCTION public.respond_vehicle_part_inquiry(
+        _inquiry_id UUID,
+        _status TEXT,
+        _seller_response TEXT DEFAULT NULL,
+        _linked_inventory_id UUID DEFAULT NULL,
+        _expected_version INTEGER DEFAULT NULL
+      )
+      RETURNS JSONB
+      LANGUAGE plpgsql
+      SECURITY DEFINER
+      SET search_path = public
+      AS $body$
+      DECLARE
+        v_user_id UUID := auth.uid();
+        v_row public.vehicle_part_inquiries%ROWTYPE;
+        v_clean_status TEXT := lower(trim(COALESCE(_status, '')));
+      BEGIN
+        IF v_user_id IS NULL THEN
+          RETURN jsonb_build_object('ok', false, 'code', 'UNAUTHENTICATED', 'message', 'Utente non autenticato');
+        END IF;
+
+        IF v_clean_status NOT IN ('nuova', 'in_gestione', 'risposta_inviata', 'chiusa') THEN
+          RETURN jsonb_build_object('ok', false, 'code', 'INVALID_STATUS', 'message', 'Stato richiesta non valido');
+        END IF;
+
+        SELECT * INTO v_row
+        FROM public.vehicle_part_inquiries
+        WHERE id = _inquiry_id
+        FOR UPDATE;
+
+        IF NOT FOUND THEN
+          RETURN jsonb_build_object('ok', false, 'code', 'NOT_FOUND', 'message', 'Richiesta non trovata');
+        END IF;
+
+        IF NOT (public.is_approved_seller(v_row.seller_id, v_user_id) OR public.has_role(v_user_id, 'admin'::public.app_role)) THEN
+          RETURN jsonb_build_object('ok', false, 'code', 'FORBIDDEN', 'message', 'Permessi insufficienti per rispondere alla richiesta');
+        END IF;
+
+        IF _expected_version IS NOT NULL AND v_row.version_num <> _expected_version THEN
+          RETURN jsonb_build_object(
+            'ok', false,
+            'code', 'CONFLICT',
+            'message', 'La richiesta è stata aggiornata nel frattempo da un altro client (Shop o Manager).'
+          );
+        END IF;
+
+        UPDATE public.vehicle_part_inquiries
+        SET
+          status = v_clean_status,
+          seller_response = CASE WHEN _seller_response IS NOT NULL THEN NULLIF(trim(_seller_response), '') ELSE seller_response END,
+          linked_inventory_id = COALESCE(_linked_inventory_id, linked_inventory_id),
+          responded_at = CASE WHEN v_clean_status = 'risposta_inviata' OR NULLIF(trim(COALESCE(_seller_response, '')), '') IS NOT NULL THEN now() ELSE responded_at END,
+          responded_by = CASE WHEN v_clean_status = 'risposta_inviata' OR NULLIF(trim(COALESCE(_seller_response, '')), '') IS NOT NULL THEN v_user_id ELSE responded_by END,
+          version_num = v_row.version_num + 1,
+          updated_at = now()
+        WHERE id = _inquiry_id
+        RETURNING * INTO v_row;
+
+        RETURN jsonb_build_object(
+          'ok', true,
+          'id', v_row.id,
+          'status', v_row.status,
+          'version_num', v_row.version_num
+        );
+      END;
+      $body$;
+    $fn$;
+
+    GRANT EXECUTE ON FUNCTION public.respond_vehicle_part_inquiry(UUID, TEXT, TEXT, UUID, INTEGER) TO authenticated;
+  END IF;
+END $$;
+
+
+-- ------------------------------------------------------------------------------
+-- 4. SUPABASE STORAGE BUCKET `vehicle-images` & POLICY DI ACCESSO
 --    Utilizza la firma corretta di database: public.has_role(auth.uid(), 'admin')
 -- ------------------------------------------------------------------------------
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
@@ -276,7 +533,7 @@ CREATE POLICY "Sellers delete own vehicle images"
 
 
 -- ------------------------------------------------------------------------------
--- 4. RPC DI SINCRONIZZAZIONE STATO SHOP <-> MANAGER CON LOCK OTTIMISTICO
+-- 5. RPC DI SINCRONIZZAZIONE STATO SHOP <-> MANAGER CON LOCK OTTIMISTICO
 -- ------------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.sync_seller_vehicle_shop_status(
   p_vehicle_id UUID,
@@ -354,3 +611,33 @@ END;
 $$;
 
 GRANT EXECUTE ON FUNCTION public.sync_seller_vehicle_shop_status(UUID, UUID, VARCHAR, TIMESTAMPTZ, VARCHAR) TO authenticated;
+
+
+-- ------------------------------------------------------------------------------
+-- 6. REALTIME PUBLICATION & REFRESH IMMEDIATO SCHEMA CACHE POSTGREST
+-- ------------------------------------------------------------------------------
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_publication_tables
+      WHERE pubname = 'supabase_realtime'
+        AND schemaname = 'public'
+        AND tablename = 'seller_vehicles'
+    ) THEN
+      ALTER PUBLICATION supabase_realtime ADD TABLE public.seller_vehicles;
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_publication_tables
+      WHERE pubname = 'supabase_realtime'
+        AND schemaname = 'public'
+        AND tablename = 'vehicle_part_inquiries'
+    ) THEN
+      ALTER PUBLICATION supabase_realtime ADD TABLE public.vehicle_part_inquiries;
+    END IF;
+  END IF;
+EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+NOTIFY pgrst, 'reload schema';

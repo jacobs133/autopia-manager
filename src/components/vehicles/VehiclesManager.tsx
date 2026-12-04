@@ -112,6 +112,7 @@ export const VehiclesManager: React.FC = () => {
   const [inquiries, setInquiries] = useState<EnrichedVehiclePartInquiry[]>([]);
   const [isInquiriesLoading, setIsInquiriesLoading] = useState<boolean>(false);
   const [inquiriesSchemaMissing, setInquiriesSchemaMissing] = useState<boolean>(false);
+  const [inquiriesSchemaReason, setInquiriesSchemaReason] = useState<string | null>(null);
   const [inquiriesError, setInquiriesError] = useState<string | null>(null);
 
   // TAB 3: Catalogo Centrale
@@ -270,6 +271,7 @@ export const VehiclesManager: React.FC = () => {
     const res = await fetchSellerVehicleInquiries({ sellerId });
     setInquiries(res.data || []);
     setInquiriesSchemaMissing(res.schemaMissing);
+    setInquiriesSchemaReason(res.schemaMissingReason || null);
     setInquiriesError(res.error);
     setIsInquiriesLoading(false);
   }, [sellerId]);
@@ -1234,8 +1236,10 @@ export const VehiclesManager: React.FC = () => {
           inquiries={inquiries}
           isLoading={isInquiriesLoading}
           schemaMissing={inquiriesSchemaMissing}
+          schemaMissingReason={inquiriesSchemaReason}
           error={inquiriesError}
           onRefresh={() => {
+            loadSchemaCapabilities(true);
             loadInquiries();
             refreshSnapshot();
           }}

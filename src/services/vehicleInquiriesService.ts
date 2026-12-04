@@ -17,6 +17,7 @@ export interface FetchInquiriesParams {
 export interface FetchInquiriesResponse {
   data: EnrichedVehiclePartInquiry[];
   schemaMissing: boolean;
+  schemaMissingReason?: string | null;
   error: string | null;
 }
 
@@ -56,6 +57,19 @@ export function getAllowedNextInquiryStatuses(
   }
 }
 
+function isTableItselfMissingError(
+  err: { code?: string; message?: string } | null | undefined
+): boolean {
+  if (!err) return false;
+  const msg = (err.message || '').toLowerCase();
+  return (
+    err.code === 'PGRST205' ||
+    err.code === '42P01' ||
+    msg.includes('could not find the table') ||
+    (msg.includes('relation') && msg.includes('does not exist'))
+  );
+}
+
 /**
  * Recupera le richieste ricambi dei clienti inviate sui veicoli completi in demolizione (`public.vehicle_part_inquiries`).
  * Scoped rigorosamente al `sellerId` del demolitore (o sede selezionata dall'admin).
@@ -68,51 +82,125 @@ export async function fetchSellerVehicleInquiries(
     return { data: [], schemaMissing: false, error: 'Client Supabase non inizializzato' };
   }
 
-  try {
-    let req = client
-      .from('vehicle_part_inquiries')
-      .select(
-        '*, vehicle:seller_vehicles(id, make, model, version, year, status, photo_url, created_at)'
-      )
-      .eq('seller_id', params.sellerId)
-      .order('created_at', { ascending: false })
-      .limit(300);
-
+  const applyInquiryFilters = <T extends { eq: Function; or: Function }>(query: T): T => {
+    let q = query.eq('seller_id', params.sellerId);
     if (params.vehicleId) {
-      req = req.eq('seller_vehicle_id', params.vehicleId);
+      q = q.eq('seller_vehicle_id', params.vehicleId);
     }
-
     if (params.status && params.status !== 'all') {
-      req = req.eq('status', params.status);
+      q = q.eq('status', params.status);
     }
-
     if (params.search && params.search.trim()) {
       const term = params.search.trim().replace(/[%*,\\]/g, '');
       if (term) {
-        req = req.or(
+        q = q.or(
           `part_name.ilike.%${term}%,customer_name.ilike.%${term}%,customer_email.ilike.%${term}%,additional_notes.ilike.%${term}%,part_position.ilike.%${term}%`
         );
       }
     }
+    return q;
+  };
 
-    const { data, error } = await req;
+  try {
+    // 1. Tentativo primario con embed relazionale seller_vehicles
+    const primaryReq = applyInquiryFilters(
+      client
+        .from('vehicle_part_inquiries')
+        .select(
+          '*, vehicle:seller_vehicles(id, make, model, version, year, status, photo_url, created_at)'
+        )
+    )
+      .order('created_at', { ascending: false })
+      .limit(300);
 
-    if (error) {
-      if (isSchemaMissingError(error)) {
-        return { data: [], schemaMissing: true, error: null };
+    const { data, error } = await primaryReq;
+
+    if (!error) {
+      const rows = ((data || []) as unknown) as EnrichedVehiclePartInquiry[];
+      return { data: rows, schemaMissing: false, schemaMissingReason: null, error: null };
+    }
+
+    // 2. Fallback senza join relazionale (protegge da eventuali discrepanze FK o cache relazioni PostgREST)
+    const plainReq = applyInquiryFilters(
+      client.from('vehicle_part_inquiries').select('*')
+    )
+      .order('created_at', { ascending: false })
+      .limit(300);
+
+    const { data: plainData, error: plainError } = await plainReq;
+
+    if (!plainError) {
+      const rawRows = (plainData || []) as VehiclePartInquiry[];
+      const vehicleIds = Array.from(
+        new Set(rawRows.map((r) => r.seller_vehicle_id).filter(Boolean))
+      );
+
+      let vehicleMap = new Map<
+        string,
+        NonNullable<EnrichedVehiclePartInquiry['vehicle']>
+      >();
+
+      if (vehicleIds.length > 0) {
+        const { data: vData } = await client
+          .from('seller_vehicles')
+          .select('id, make, model, version, year, status, photo_url, created_at')
+          .in('id', vehicleIds);
+
+        if (vData) {
+          vehicleMap = new Map(vData.map((v) => [v.id, v]));
+        }
       }
+
+      const enriched: EnrichedVehiclePartInquiry[] = rawRows.map((row) => ({
+        ...row,
+        vehicle: vehicleMap.get(row.seller_vehicle_id) || null,
+      }));
+
+      return { data: enriched, schemaMissing: false, schemaMissingReason: null, error: null };
+    }
+
+    // 3. Verifica diretta esistenza tabella prima di mostrare il banner di migrazione mancante
+    if (isTableItselfMissingError(plainError)) {
       return {
         data: [],
-        schemaMissing: false,
-        error: `Errore caricamento richieste veicoli: ${error.message}`,
+        schemaMissing: true,
+        schemaMissingReason: plainError.message || plainError.code || null,
+        error: null,
       };
     }
 
-    const rows = ((data || []) as unknown) as EnrichedVehiclePartInquiry[];
-    return { data: rows, schemaMissing: false, error: null };
+    const { error: probeError } = await client
+      .from('vehicle_part_inquiries')
+      .select('id')
+      .limit(1);
+
+    if (probeError && isSchemaMissingError(probeError)) {
+      return {
+        data: [],
+        schemaMissing: true,
+        schemaMissingReason: probeError.message || probeError.code || null,
+        error: null,
+      };
+    }
+
+    if (isSchemaMissingError(plainError)) {
+      return {
+        data: [],
+        schemaMissing: true,
+        schemaMissingReason: plainError.message || plainError.code || null,
+        error: null,
+      };
+    }
+
+    return {
+      data: [],
+      schemaMissing: false,
+      schemaMissingReason: null,
+      error: `Errore caricamento richieste veicoli: ${plainError.message}`,
+    };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Eccezione caricamento richieste veicoli';
-    return { data: [], schemaMissing: false, error: msg };
+    return { data: [], schemaMissing: false, schemaMissingReason: null, error: msg };
   }
 }
 
