@@ -8,12 +8,12 @@ export type SellerVehicleUpdate = Database['public']['Tables']['seller_vehicles'
 export type SellerVehicleImage = Database['public']['Tables']['seller_vehicle_images']['Row'];
 export type SellerVehicleImageInsert = Database['public']['Tables']['seller_vehicle_images']['Insert'];
 
-export type SellerVehiclePartRequest =
-  Database['public']['Tables']['seller_vehicle_part_requests']['Row'];
-export type SellerVehiclePartRequestUpdate =
-  Database['public']['Tables']['seller_vehicle_part_requests']['Update'];
+export type VehiclePartInquiry =
+  Database['public']['Tables']['vehicle_part_inquiries']['Row'];
+export type VehiclePartInquiryUpdate =
+  Database['public']['Tables']['vehicle_part_inquiries']['Update'];
 
-export type PublicShopVehicle = Database['public']['Views']['public_shop_vehicles']['Row'];
+export type PublicSellerVehicle = Database['public']['Views']['public_seller_vehicles']['Row'];
 
 export type CatalogVehicle = Database['public']['Tables']['vehicles']['Row'];
 export type CatalogVehicleInsert = Database['public']['Tables']['vehicles']['Insert'];
@@ -22,14 +22,19 @@ export type CatalogVehicleUpdate = Database['public']['Tables']['vehicles']['Upd
 export type ShopVehicleStatus = 'draft' | 'published' | 'unavailable' | 'archived';
 
 export type VehicleImageCategory =
-  | 'front'
-  | 'rear'
-  | 'side'
-  | 'engine_bay'
-  | 'interior'
-  | 'detail';
+  | 'anteriore'
+  | 'posteriore'
+  | 'laterale'
+  | 'vano_motore'
+  | 'interni'
+  | 'dettaglio'
+  | 'altro';
 
-export type VehiclePartInquiryStatus = 'new' | 'in_progress' | 'replied' | 'closed';
+export type VehiclePartInquiryStatus =
+  | 'nuova'
+  | 'in_gestione'
+  | 'risposta_inviata'
+  | 'chiusa';
 
 export interface VehicleFilters {
   search?: string;
@@ -101,20 +106,32 @@ export interface PublicVehicleShopPayload {
   shop_status: ShopVehicleStatus;
 }
 
-export interface EnrichedVehiclePartInquiry extends SellerVehiclePartRequest {
+export interface EnrichedVehiclePartInquiry extends VehiclePartInquiry {
   vehicle?: Pick<
     SellerVehicle,
-    'id' | 'make' | 'model' | 'version' | 'year' | 'internal_code' | 'shop_status' | 'photo_url'
+    'id' | 'make' | 'model' | 'version' | 'year' | 'internal_code' | 'shop_status' | 'status' | 'photo_url'
   > | null;
 }
 
+/**
+ * Stati operativi compatibili con il vincolo CHECK condiviso tra Autopia Shop e Autopia Manager.
+ */
 export const VEHICLE_STATUS_OPTIONS: { value: string; label: string; color: string }[] = [
-  { value: 'in_attesa', label: 'In attesa di bonifica', color: 'bg-amber-50 text-amber-800 border-amber-200' },
-  { value: 'bonificato', label: 'Bonificato / Sicuro', color: 'bg-sky-50 text-sky-800 border-sky-200' },
-  { value: 'in_smontaggio', label: 'In smontaggio ricambi', color: 'bg-teal-50 text-teal-800 border-teal-200' },
-  { value: 'completato', label: 'Smontaggio completato', color: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
-  { value: 'demolito', label: 'Carcassa rottamata/pressata', color: 'bg-slate-100 text-slate-700 border-slate-200' },
+  { value: 'in_lavorazione', label: 'In lavorazione (interno)', color: 'bg-amber-50 text-amber-800 border-amber-200' },
+  { value: 'pubblicato', label: 'Pubblicato su Autopia Shop', color: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
+  { value: 'temporaneamente_non_disponibile', label: 'Temporaneamente non disponibile', color: 'bg-sky-50 text-sky-800 border-sky-200' },
+  { value: 'smontato', label: 'Smontaggio completato', color: 'bg-teal-50 text-teal-800 border-teal-200' },
+  { value: 'esaurito', label: 'Ricambi esauriti', color: 'bg-slate-100 text-slate-700 border-slate-200' },
+  { value: 'archiviato', label: 'Archiviato / Dismesso', color: 'bg-slate-100 text-slate-700 border-slate-200' },
 ];
+
+export const LEGACY_VEHICLE_STATUS_META: Record<string, { label: string; color: string }> = {
+  in_attesa: { label: 'In attesa di bonifica', color: 'bg-amber-50 text-amber-800 border-amber-200' },
+  bonificato: { label: 'Bonificato / Sicuro', color: 'bg-sky-50 text-sky-800 border-sky-200' },
+  in_smontaggio: { label: 'In smontaggio ricambi', color: 'bg-teal-50 text-teal-800 border-teal-200' },
+  completato: { label: 'Smontaggio completato', color: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
+  demolito: { label: 'Carcassa rottamata/pressata', color: 'bg-slate-100 text-slate-700 border-slate-200' },
+};
 
 export const SHOP_VEHICLE_STATUS_OPTIONS: {
   value: ShopVehicleStatus;
@@ -157,12 +174,13 @@ export const VEHICLE_IMAGE_CATEGORIES: {
   value: VehicleImageCategory;
   label: string;
 }[] = [
-  { value: 'front', label: 'Vista anteriore' },
-  { value: 'rear', label: 'Vista posteriore' },
-  { value: 'side', label: 'Vista laterale' },
-  { value: 'engine_bay', label: 'Vano motore' },
-  { value: 'interior', label: 'Interni' },
-  { value: 'detail', label: 'Dettagli utili' },
+  { value: 'anteriore', label: 'Vista anteriore' },
+  { value: 'posteriore', label: 'Vista posteriore' },
+  { value: 'laterale', label: 'Vista laterale' },
+  { value: 'vano_motore', label: 'Vano motore' },
+  { value: 'interni', label: 'Interni' },
+  { value: 'dettaglio', label: 'Dettagli utili' },
+  { value: 'altro', label: 'Altro' },
 ];
 
 export const VEHICLE_INQUIRY_STATUS_OPTIONS: {
@@ -170,10 +188,10 @@ export const VEHICLE_INQUIRY_STATUS_OPTIONS: {
   label: string;
   tone: 'brand' | 'success' | 'warning' | 'danger' | 'info' | 'neutral';
 }[] = [
-  { value: 'new', label: 'Nuova', tone: 'warning' },
-  { value: 'in_progress', label: 'In gestione', tone: 'info' },
-  { value: 'replied', label: 'Risposta inviata', tone: 'success' },
-  { value: 'closed', label: 'Chiusa', tone: 'neutral' },
+  { value: 'nuova', label: 'Nuova', tone: 'warning' },
+  { value: 'in_gestione', label: 'In gestione', tone: 'info' },
+  { value: 'risposta_inviata', label: 'Risposta inviata', tone: 'success' },
+  { value: 'chiusa', label: 'Chiusa', tone: 'neutral' },
 ];
 
 export const FUEL_TYPE_OPTIONS = [
@@ -204,11 +222,64 @@ export const BODY_STYLE_OPTIONS = [
   'Pick-up',
 ];
 
-export function normalizeShopVehicleStatus(raw?: string | null): ShopVehicleStatus {
-  if (raw === 'published' || raw === 'unavailable' || raw === 'archived' || raw === 'draft') {
-    return raw;
+export function normalizeVehicleImageCategory(raw?: string | null): VehicleImageCategory {
+  switch (raw) {
+    case 'anteriore':
+    case 'front':
+      return 'anteriore';
+    case 'posteriore':
+    case 'rear':
+      return 'posteriore';
+    case 'laterale':
+    case 'side':
+      return 'laterale';
+    case 'vano_motore':
+    case 'engine_bay':
+      return 'vano_motore';
+    case 'interni':
+    case 'interior':
+      return 'interni';
+    case 'dettaglio':
+    case 'detail':
+      return 'dettaglio';
+    case 'altro':
+      return 'altro';
+    default:
+      return 'altro';
   }
+}
+
+export function normalizeShopVehicleStatus(
+  rawShopStatus?: string | null,
+  rawStatus?: string | null
+): ShopVehicleStatus {
+  if (
+    rawShopStatus === 'published' ||
+    rawShopStatus === 'unavailable' ||
+    rawShopStatus === 'archived'
+  ) {
+    return rawShopStatus;
+  }
+  if (rawStatus === 'pubblicato') return 'published';
+  if (rawStatus === 'temporaneamente_non_disponibile') return 'unavailable';
+  if (rawStatus === 'archiviato' || rawStatus === 'esaurito') return 'archived';
+  if (rawShopStatus === 'draft') return 'draft';
   return 'draft';
+}
+
+export function mapShopStatusToVehicleStatus(
+  shopStatus: ShopVehicleStatus
+): 'pubblicato' | 'temporaneamente_non_disponibile' | 'archiviato' | 'in_lavorazione' {
+  switch (shopStatus) {
+    case 'published':
+      return 'pubblicato';
+    case 'unavailable':
+      return 'temporaneamente_non_disponibile';
+    case 'archived':
+      return 'archiviato';
+    default:
+      return 'in_lavorazione';
+  }
 }
 
 export function getVehicleInternalCode(vehicle: Partial<SellerVehicle>): string {
@@ -245,7 +316,8 @@ export function buildPrivacySafeShopPayload(
   vehicle: SellerVehicle
 ): PublicVehicleShopPayload {
   const mileage = extractVehicleMileage(vehicle);
-  let safeDesc = vehicle.public_description?.trim() || null;
+  let safeDesc =
+    vehicle.public_description?.trim() || vehicle.description?.trim() || null;
 
   if (safeDesc) {
     if (vehicle.plate && vehicle.plate.trim().length >= 4) {
@@ -278,6 +350,6 @@ export function buildPrivacySafeShopPayload(
     color: vehicle.color || null,
     public_description: safeDesc,
     photo_url: vehicle.photo_url || null,
-    shop_status: normalizeShopVehicleStatus(vehicle.shop_status),
+    shop_status: normalizeShopVehicleStatus(vehicle.shop_status, vehicle.status),
   };
 }

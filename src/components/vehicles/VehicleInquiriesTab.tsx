@@ -60,7 +60,7 @@ export const VehicleInquiriesTab: React.FC<VehicleInquiriesTabProps> = ({
   const [statusFilter, setStatusFilter] = useState<VehiclePartInquiryStatus | 'all'>('all');
   const [activeReplyId, setActiveReplyId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState('');
-  const [replyTargetStatus, setReplyTargetStatus] = useState<VehiclePartInquiryStatus>('replied');
+  const [replyTargetStatus, setReplyTargetStatus] = useState<VehiclePartInquiryStatus>('risposta_inviata');
   const [isUpdatingId, setIsUpdatingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
@@ -74,10 +74,12 @@ export const VehicleInquiriesTab: React.FC<VehicleInquiriesTabProps> = ({
       if (!q) return true;
       const v = inq.vehicle;
       return (
-        inq.requested_part_name.toLowerCase().includes(q) ||
-        inq.requester_name.toLowerCase().includes(q) ||
-        inq.requester_email.toLowerCase().includes(q) ||
-        (inq.requested_part_notes && inq.requested_part_notes.toLowerCase().includes(q)) ||
+        inq.part_name.toLowerCase().includes(q) ||
+        inq.customer_name.toLowerCase().includes(q) ||
+        inq.customer_email.toLowerCase().includes(q) ||
+        (inq.part_position && inq.part_position.toLowerCase().includes(q)) ||
+        (inq.additional_notes && inq.additional_notes.toLowerCase().includes(q)) ||
+        (inq.vehicle_make && `${inq.vehicle_make} ${inq.vehicle_model || ''}`.toLowerCase().includes(q)) ||
         (v && `${v.make} ${v.model} ${v.internal_code || ''}`.toLowerCase().includes(q))
       );
     });
@@ -95,11 +97,13 @@ export const VehicleInquiriesTab: React.FC<VehicleInquiriesTabProps> = ({
       sellerId,
       inquiryId: inq.id,
       status: nextStatus,
+      expectedVersion: inq.version_num,
     });
 
     setIsUpdatingId(null);
     if (res.error) {
       setActionError(res.error);
+      if (res.conflictDetected) onRefresh();
       return;
     }
 
@@ -114,6 +118,8 @@ export const VehicleInquiriesTab: React.FC<VehicleInquiriesTabProps> = ({
 
     const vehicleLabel = inq.vehicle
       ? `${inq.vehicle.make} ${inq.vehicle.model}${inq.vehicle.year ? ` (${inq.vehicle.year})` : ''}`
+      : inq.vehicle_make
+      ? `${inq.vehicle_make} ${inq.vehicle_model || ''}`
       : undefined;
 
     const res = await updateVehicleInquiryStatus({
@@ -121,14 +127,16 @@ export const VehicleInquiriesTab: React.FC<VehicleInquiriesTabProps> = ({
       inquiryId: inq.id,
       status: replyTargetStatus,
       sellerResponse: replyDraft,
+      expectedVersion: inq.version_num,
       notifyBuyerId: inq.buyer_id,
       vehicleLabel,
-      requestedPartName: inq.requested_part_name,
+      requestedPartName: inq.part_name,
     });
 
     setIsUpdatingId(null);
     if (res.error) {
       setActionError(res.error);
+      if (res.conflictDetected) onRefresh();
       return;
     }
 
@@ -257,7 +265,8 @@ export const VehicleInquiriesTab: React.FC<VehicleInquiriesTabProps> = ({
                       <div className="flex flex-wrap items-center gap-2">
                         <StatusBadge tone={meta.tone}>{meta.label}</StatusBadge>
                         <span className="text-sm font-bold text-[#131C1B]">
-                          {inq.requested_part_name}
+                          {inq.part_name}
+                          {inq.part_position ? ` · ${inq.part_position}` : ''}
                         </span>
                         <span className="text-[11px] font-mono tabular-nums text-[#667774] inline-flex items-center gap-1">
                           <Clock className="w-3 h-3" />
@@ -271,39 +280,44 @@ export const VehicleInquiriesTab: React.FC<VehicleInquiriesTabProps> = ({
                         </span>
                       </div>
 
-                      {inq.requested_part_notes && (
+                      {inq.additional_notes && (
                         <p className="text-xs text-[#374845] bg-white border border-[#E2E8E7] rounded-lg p-2.5 leading-relaxed">
-                          &ldquo;{inq.requested_part_notes}&rdquo;
+                          &ldquo;{inq.additional_notes}&rdquo;
                         </p>
                       )}
 
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[#455451]">
                         <span className="font-semibold text-[#131C1B]">
-                          Cliente: {inq.requester_name}
+                          Cliente: {inq.customer_name}
                         </span>
                         <span className="inline-flex items-center gap-1 font-mono">
                           <Mail className="w-3 h-3 text-[#074E44]" />
-                          {inq.requester_email}
+                          {inq.customer_email}
                         </span>
-                        {inq.requester_phone && (
+                        {inq.customer_phone && (
                           <span className="inline-flex items-center gap-1 font-mono">
                             <Phone className="w-3 h-3 text-[#074E44]" />
-                            {inq.requester_phone}
+                            {inq.customer_phone}
                           </span>
                         )}
                       </div>
 
-                      {inq.vehicle && (
+                      {(inq.vehicle || inq.vehicle_make) && (
                         <div className="pt-1 flex flex-wrap items-center gap-2 text-[11px]">
                           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#EAF3F1] border border-[#C6DFDA] text-[#074E44] font-semibold">
                             <Car className="w-3.5 h-3.5" />
                             <span>
-                              {inq.vehicle.make} {inq.vehicle.model}{' '}
-                              {inq.vehicle.year ? `(${inq.vehicle.year})` : ''}
+                              {inq.vehicle?.make || inq.vehicle_make}{' '}
+                              {inq.vehicle?.model || inq.vehicle_model}{' '}
+                              {inq.vehicle?.year || inq.vehicle_year
+                                ? `(${inq.vehicle?.year || inq.vehicle_year})`
+                                : ''}
                             </span>
-                            <span className="font-mono opacity-80">
-                              · {getVehicleInternalCode(inq.vehicle)}
-                            </span>
+                            {inq.vehicle && (
+                              <span className="font-mono opacity-80">
+                                · {getVehicleInternalCode(inq.vehicle)}
+                              </span>
+                            )}
                           </span>
 
                           {onOpenVehicle && (
@@ -346,7 +360,9 @@ export const VehicleInquiriesTab: React.FC<VehicleInquiriesTabProps> = ({
                           } else {
                             setActiveReplyId(inq.id);
                             setReplyDraft(inq.seller_response || '');
-                            setReplyTargetStatus(normStatus === 'closed' ? 'closed' : 'replied');
+                            setReplyTargetStatus(
+                              normStatus === 'chiusa' ? 'chiusa' : 'risposta_inviata'
+                            );
                           }
                         }}
                       >
@@ -399,9 +415,9 @@ export const VehicleInquiriesTab: React.FC<VehicleInquiriesTabProps> = ({
                             }
                             className="bg-[#F7FAF9] border border-[#CFDAD7] rounded-md px-2 py-1 text-xs font-semibold"
                           >
-                            <option value="in_progress">In gestione</option>
-                            <option value="replied">Risposta inviata</option>
-                            <option value="closed">Chiusa</option>
+                            <option value="in_gestione">In gestione</option>
+                            <option value="risposta_inviata">Risposta inviata</option>
+                            <option value="chiusa">Chiusa</option>
                           </select>
                         </div>
 

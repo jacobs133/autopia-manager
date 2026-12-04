@@ -14,7 +14,11 @@ import type {
   VehiclePartsSummary,
   DonorSchemaCapabilities,
 } from '../types/vehicles';
-import { extractVehicleMileage, normalizeShopVehicleStatus } from '../types/vehicles';
+import {
+  extractVehicleMileage,
+  mapShopStatusToVehicleStatus,
+  normalizeShopVehicleStatus,
+} from '../types/vehicles';
 import type { InventoryItem } from '../types/inventory';
 
 export interface FetchVehiclesParams {
@@ -126,9 +130,12 @@ export async function checkDonorSchemaCapabilities(
 
   try {
     const [colsRes, imgsRes, reqsRes] = await Promise.all([
-      client.from('seller_vehicles').select('shop_status, internal_code, displacement, mileage, color, public_description').limit(1),
-      client.from('seller_vehicle_images').select('id').limit(1),
-      client.from('seller_vehicle_part_requests').select('id').limit(1),
+      client
+        .from('seller_vehicles')
+        .select('shop_status, internal_code, public_description')
+        .limit(1),
+      client.from('seller_vehicle_images').select('id, is_primary').limit(1),
+      client.from('vehicle_part_inquiries').select('id').limit(1),
     ]);
 
     const caps: DonorSchemaCapabilities = {
@@ -187,8 +194,28 @@ export async function fetchSellerVehicles(params: FetchVehiclesParams): Promise<
       query = query.eq('status', filters.status);
     }
 
-    if (filters.shopStatus && filters.shopStatus !== 'all' && caps.extendedColumnsAvailable) {
-      query = query.eq('shop_status', filters.shopStatus);
+    if (filters.shopStatus && filters.shopStatus !== 'all') {
+      if (caps.extendedColumnsAvailable) {
+        if (filters.shopStatus === 'published') {
+          query = query.or('shop_status.eq.published,status.eq.pubblicato');
+        } else if (filters.shopStatus === 'unavailable') {
+          query = query.or('shop_status.eq.unavailable,status.eq.temporaneamente_non_disponibile');
+        } else if (filters.shopStatus === 'archived') {
+          query = query.or('shop_status.eq.archived,status.in.(archiviato,esaurito)');
+        } else {
+          query = query.eq('shop_status', 'draft');
+        }
+      } else {
+        if (filters.shopStatus === 'published') {
+          query = query.eq('status', 'pubblicato');
+        } else if (filters.shopStatus === 'unavailable') {
+          query = query.eq('status', 'temporaneamente_non_disponibile');
+        } else if (filters.shopStatus === 'archived') {
+          query = query.in('status', ['archiviato', 'esaurito']);
+        } else {
+          query = query.in('status', ['in_lavorazione', 'smontato']);
+        }
+      }
     }
 
     if (filters.year) {
@@ -229,18 +256,46 @@ export async function fetchSellerVehicles(params: FetchVehiclesParams): Promise<
   }
 }
 
-function stripExtendedFieldsForLegacySchema<T extends Record<string, unknown>>(obj: T): T {
+function stripBridgeOnlyFields<T extends Record<string, unknown>>(obj: T): T {
   const clone: Record<string, unknown> = { ...obj };
   delete clone.internal_code;
-  delete clone.displacement;
-  delete clone.mileage;
-  delete clone.color;
   delete clone.public_description;
   delete clone.shop_status;
-  delete clone.published_at;
   delete clone.archived_at;
   delete clone.sync_source;
   return clone as T;
+}
+
+function stripExtendedFieldsForLegacySchema<T extends Record<string, unknown>>(obj: T): T {
+  const clone = stripBridgeOnlyFields(obj) as Record<string, unknown>;
+  delete clone.displacement;
+  delete clone.mileage;
+  delete clone.color;
+  delete clone.description;
+  delete clone.published_at;
+  delete clone.version_num;
+  return clone as T;
+}
+
+function resolveSynchronizedVehicleStatus(
+  shopStatus: ShopVehicleStatus,
+  requestedStatus?: string | null
+): string {
+  if (shopStatus === 'published') return 'pubblicato';
+  if (shopStatus === 'unavailable') return 'temporaneamente_non_disponibile';
+  if (shopStatus === 'archived') {
+    return requestedStatus === 'esaurito' ? 'esaurito' : 'archiviato';
+  }
+  const clean = requestedStatus?.trim();
+  if (
+    !clean ||
+    clean === 'pubblicato' ||
+    clean === 'temporaneamente_non_disponibile' ||
+    clean === 'archiviato'
+  ) {
+    return 'in_lavorazione';
+  }
+  return clean;
 }
 
 /**
@@ -265,7 +320,10 @@ export async function createSellerVehicle(
 
   try {
     const nowIso = new Date().toISOString();
-    const shopStatus = normalizeShopVehicleStatus(vehicle.shop_status);
+    const shopStatus = normalizeShopVehicleStatus(vehicle.shop_status, vehicle.status);
+    const resolvedStatus = resolveSynchronizedVehicleStatus(shopStatus, vehicle.status);
+    const publicDesc =
+      (vehicle.public_description ?? vehicle.description)?.trim() || null;
     const parsedMileage =
       vehicle.mileage !== undefined && vehicle.mileage !== null && !Number.isNaN(Number(vehicle.mileage))
         ? Math.max(0, Math.round(Number(vehicle.mileage)))
@@ -283,7 +341,7 @@ export async function createSellerVehicle(
       vin: vehicle.vin ? vehicle.vin.trim().toUpperCase() : null,
       arrival_date: vehicle.arrival_date || nowIso.split('T')[0],
       location: vehicle.location?.trim() || null,
-      status: vehicle.status?.trim() || 'in_attesa',
+      status: resolvedStatus,
       engine: vehicle.engine?.trim() || null,
       displacement: vehicle.displacement?.trim() || null,
       power: vehicle.power?.trim() || null,
@@ -293,7 +351,8 @@ export async function createSellerVehicle(
       mileage: parsedMileage,
       color: vehicle.color?.trim() || null,
       notes: vehicle.notes?.trim() || null,
-      public_description: vehicle.public_description?.trim() || null,
+      description: publicDesc,
+      public_description: publicDesc,
       photo_url: vehicle.photo_url?.trim() || null,
       catalog_vehicle_id: vehicle.catalog_vehicle_id || null,
       shop_status: shopStatus,
@@ -310,6 +369,24 @@ export async function createSellerVehicle(
 
     if (error) {
       if (isSchemaMissingError(error)) {
+        // Stage 1: compatibile con schema Shop (`20261203100000`) senza ancora le colonne ponte di `donor_vehicles_migration.sql`
+        const shopOnlyPayload = stripBridgeOnlyFields(payload);
+        const { data: shopData, error: shopErr } = await client
+          .from('seller_vehicles')
+          .insert(shopOnlyPayload)
+          .select('*')
+          .single();
+
+        if (!shopErr && shopData) {
+          resetDonorSchemaCapabilitiesCache();
+          return { data: shopData, schemaFallbackUsed: true, error: null };
+        }
+
+        if (shopErr && !isSchemaMissingError(shopErr)) {
+          return { data: null, error: `Errore salvataggio veicolo: ${shopErr.message}` };
+        }
+
+        // Stage 2: fallback DB base pre-migrazione
         const legacyPayload = stripExtendedFieldsForLegacySchema(payload);
         if (parsedMileage !== null) {
           const kmTag = `[Km: ${parsedMileage.toLocaleString('it-IT')} km]`;
@@ -339,13 +416,13 @@ export async function createSellerVehicle(
 
 /**
  * Aggiorna i dati di un veicolo demolito verificando proprietà e prevenendo sovrascritture
- * concorrenti tramite `expectedUpdatedAt` (sincronizzazione bidirezionale Shop <-> Manager).
+ * concorrenti tramite `expectedUpdatedAt` / `expectedVersion` (sincronizzazione bidirezionale Shop <-> Manager).
  */
 export async function updateSellerVehicle(
   sellerId: string,
   vehicleId: string,
   updates: Partial<SellerVehicleUpdate>,
-  options?: { expectedUpdatedAt?: string | null; forceOverwrite?: boolean }
+  options?: { expectedUpdatedAt?: string | null; expectedVersion?: number | null; forceOverwrite?: boolean }
 ): Promise<VehicleMutationResult> {
   const client = getSupabaseClient();
   if (!client) {
@@ -360,8 +437,9 @@ export async function updateSellerVehicle(
   }
 
   try {
-    // Protezione da conflitto concorrente prima del salvataggio
-    if (options?.expectedUpdatedAt && !options?.forceOverwrite) {
+    let remoteVersion: number | undefined;
+
+    if ((options?.expectedUpdatedAt || typeof options?.expectedVersion === 'number') && !options?.forceOverwrite) {
       const { data: currentRemote } = await client
         .from('seller_vehicles')
         .select('*')
@@ -369,19 +447,29 @@ export async function updateSellerVehicle(
         .eq('seller_id', sellerId)
         .maybeSingle();
 
-      if (
-        currentRemote &&
-        currentRemote.updated_at &&
-        new Date(currentRemote.updated_at).getTime() !==
-          new Date(options.expectedUpdatedAt).getTime()
-      ) {
-        return {
-          data: null,
-          conflictDetected: true,
-          latestRemoteVehicle: currentRemote,
-          error:
-            'Questo veicolo è stato aggiornato nel frattempo (da Autopia Shop o da un altro operatore). Ricarica i dati aggiornati o conferma la sovrascrittura.',
-        };
+      if (currentRemote) {
+        remoteVersion = currentRemote.version_num;
+        const updatedAtMismatch = Boolean(
+          options.expectedUpdatedAt &&
+            currentRemote.updated_at &&
+            new Date(currentRemote.updated_at).getTime() !==
+              new Date(options.expectedUpdatedAt).getTime()
+        );
+        const versionMismatch = Boolean(
+          typeof options.expectedVersion === 'number' &&
+            typeof currentRemote.version_num === 'number' &&
+            currentRemote.version_num !== options.expectedVersion
+        );
+
+        if (updatedAtMismatch || versionMismatch) {
+          return {
+            data: null,
+            conflictDetected: true,
+            latestRemoteVehicle: currentRemote,
+            error:
+              'Questo veicolo è stato aggiornato nel frattempo (da Autopia Shop o da un altro operatore). Ricarica i dati aggiornati o conferma la sovrascrittura.',
+          };
+        }
       }
     }
 
@@ -403,9 +491,16 @@ export async function updateSellerVehicle(
     if (payload.internal_code !== undefined) {
       payload.internal_code = payload.internal_code?.trim() || null;
     }
+    if (payload.public_description !== undefined && payload.description === undefined) {
+      payload.description = payload.public_description?.trim() || null;
+    } else if (payload.description !== undefined && payload.public_description === undefined) {
+      payload.public_description = payload.description?.trim() || null;
+    }
+
     if (payload.shop_status !== undefined) {
-      const normalized = normalizeShopVehicleStatus(payload.shop_status);
+      const normalized = normalizeShopVehicleStatus(payload.shop_status, payload.status);
       payload.shop_status = normalized;
+      payload.status = resolveSynchronizedVehicleStatus(normalized, payload.status);
       if (normalized === 'published' && !payload.published_at) {
         payload.published_at = nowIso;
       }
@@ -414,6 +509,12 @@ export async function updateSellerVehicle(
       } else {
         payload.archived_at = null;
       }
+    } else if (payload.status !== undefined) {
+      payload.shop_status = normalizeShopVehicleStatus(undefined, payload.status);
+    }
+
+    if (typeof remoteVersion === 'number') {
+      payload.version_num = remoteVersion + 1;
     }
 
     delete (payload as Record<string, unknown>).seller_id;
@@ -429,6 +530,26 @@ export async function updateSellerVehicle(
 
     if (error) {
       if (isSchemaMissingError(error)) {
+        // Stage 1: schema Shop senza colonne ponte Manager
+        const shopOnlyPayload = stripBridgeOnlyFields(payload);
+        const { data: shopData, error: shopErr } = await client
+          .from('seller_vehicles')
+          .update(shopOnlyPayload)
+          .eq('id', vehicleId)
+          .eq('seller_id', sellerId)
+          .select('*')
+          .single();
+
+        if (!shopErr && shopData) {
+          resetDonorSchemaCapabilitiesCache();
+          return { data: shopData, schemaFallbackUsed: true, error: null };
+        }
+
+        if (shopErr && !isSchemaMissingError(shopErr)) {
+          return { data: null, error: `Errore modifica veicolo: ${shopErr.message}` };
+        }
+
+        // Stage 2: schema minimo
         const legacyPayload = stripExtendedFieldsForLegacySchema(payload);
         const { data: legacyData, error: legacyErr } = await client
           .from('seller_vehicles')
@@ -456,13 +577,15 @@ export async function updateSellerVehicle(
 
 /**
  * Aggiorna lo stato di pubblicazione del veicolo su Autopia Shop
- * ('draft' | 'published' | 'unavailable' | 'archived') con protezione conflitti.
+ * ('draft' | 'published' | 'unavailable' | 'archived') sincronizzato con `status` Shop
+ * (`in_lavorazione` | `pubblicato` | `temporaneamente_non_disponibile` | `archiviato`) e lock ottimistico.
  */
 export async function updateVehicleShopPublicationStatus(params: {
   sellerId: string;
   vehicleId: string;
   nextShopStatus: ShopVehicleStatus;
   expectedUpdatedAt?: string | null;
+  expectedVersion?: number | null;
   forceOverwrite?: boolean;
 }): Promise<VehicleMutationResult> {
   const client = getSupabaseClient();
@@ -471,8 +594,8 @@ export async function updateVehicleShopPublicationStatus(params: {
   }
 
   try {
-    // Tenta prima la RPC dedicata con lock ottimistico su PostgreSQL
     if (!params.forceOverwrite) {
+      // 1. Tentativo tramite RPC ponte `sync_seller_vehicle_shop_status`
       const { data: rpcRes, error: rpcErr } = await client.rpc(
         'sync_seller_vehicle_shop_status',
         {
@@ -514,15 +637,61 @@ export async function updateVehicleShopPublicationStatus(params: {
           return { data: updatedRow || null, error: null };
         }
       }
+
+      // 2. Se la RPC ponte non è ancora installata, prova la RPC nativa Shop `change_seller_vehicle_status`
+      if (rpcErr && isSchemaMissingError(rpcErr)) {
+        const mappedShopStatus = mapShopStatusToVehicleStatus(params.nextShopStatus);
+        const { data: shopRpcRes, error: shopRpcErr } = await client.rpc(
+          'change_seller_vehicle_status',
+          {
+            _vehicle_id: params.vehicleId,
+            _new_status: mappedShopStatus,
+            _expected_version: params.expectedVersion ?? null,
+          }
+        );
+
+        if (
+          shopRpcErr &&
+          shopRpcErr.message &&
+          (shopRpcErr.message.includes('CONFLITTO') || shopRpcErr.message.toLowerCase().includes('conflict'))
+        ) {
+          const { data: remoteRow } = await client
+            .from('seller_vehicles')
+            .select('*')
+            .eq('id', params.vehicleId)
+            .eq('seller_id', params.sellerId)
+            .maybeSingle();
+          return {
+            data: null,
+            conflictDetected: true,
+            latestRemoteVehicle: remoteRow || null,
+            error: 'Conflitto rilevato: il veicolo è stato modificato da Autopia Shop.',
+          };
+        }
+
+        if (!shopRpcErr && shopRpcRes !== undefined) {
+          const { data: updatedRow } = await client
+            .from('seller_vehicles')
+            .select('*')
+            .eq('id', params.vehicleId)
+            .eq('seller_id', params.sellerId)
+            .single();
+          if (updatedRow) return { data: updatedRow, error: null };
+        }
+      }
     }
 
-    // Fallback diretto tramite updateSellerVehicle se la RPC non è ancora stata eseguita
+    // 3. Fallback diretto con sincronizzazione di entrambi i campi `shop_status` e `status`
     return updateSellerVehicle(
       params.sellerId,
       params.vehicleId,
-      { shop_status: params.nextShopStatus },
+      {
+        shop_status: params.nextShopStatus,
+        status: mapShopStatusToVehicleStatus(params.nextShopStatus),
+      },
       {
         expectedUpdatedAt: params.expectedUpdatedAt,
+        expectedVersion: params.expectedVersion,
         forceOverwrite: params.forceOverwrite,
       }
     );

@@ -30,6 +30,7 @@ import type {
 } from '../../types/vehicles';
 import {
   VEHICLE_STATUS_OPTIONS,
+  LEGACY_VEHICLE_STATUS_META,
   SHOP_VEHICLE_STATUS_OPTIONS,
   FUEL_TYPE_OPTIONS,
   TRANSMISSION_OPTIONS,
@@ -130,7 +131,7 @@ export const VehicleFormModal: React.FC<VehicleFormModalProps> = ({
   const [vin, setVin] = useState('');
   const [arrivalDate, setArrivalDate] = useState(new Date().toISOString().split('T')[0]);
   const [location, setLocation] = useState('');
-  const [status, setStatus] = useState('in_attesa');
+  const [status, setStatus] = useState('in_lavorazione');
   const [notes, setNotes] = useState('');
 
   // Campi vetrina pubblica Autopia Shop
@@ -144,6 +145,7 @@ export const VehicleFormModal: React.FC<VehicleFormModalProps> = ({
 
   // Conflitti & salvataggio
   const [loadedUpdatedAt, setLoadedUpdatedAt] = useState<string | null>(null);
+  const [loadedVersionNum, setLoadedVersionNum] = useState<number | null>(null);
   const [conflictRemote, setConflictRemote] = useState<SellerVehicle | null>(null);
   const [confirmYearMismatch, setConfirmYearMismatch] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -169,12 +171,13 @@ export const VehicleFormModal: React.FC<VehicleFormModalProps> = ({
     setVin(v.vin || '');
     setArrivalDate(v.arrival_date || new Date().toISOString().split('T')[0]);
     setLocation(v.location || '');
-    setStatus(v.status || 'in_attesa');
+    setStatus(v.status || 'in_lavorazione');
     setNotes(v.notes || '');
-    setShopStatus(normalizeShopVehicleStatus(v.shop_status));
-    setPublicDescription(v.public_description || '');
+    setShopStatus(normalizeShopVehicleStatus(v.shop_status, v.status));
+    setPublicDescription(v.public_description || v.description || '');
     setPhotoUrl(v.photo_url || '');
     setLoadedUpdatedAt(v.updated_at || null);
+    setLoadedVersionNum(typeof v.version_num === 'number' ? v.version_num : null);
   }, []);
 
   useEffect(() => {
@@ -236,12 +239,13 @@ export const VehicleFormModal: React.FC<VehicleFormModalProps> = ({
       setVin('');
       setArrivalDate(new Date().toISOString().split('T')[0]);
       setLocation('');
-      setStatus('in_attesa');
+      setStatus('in_lavorazione');
       setNotes('');
       setShopStatus('draft');
       setPublicDescription('');
       setPhotoUrl('');
       setLoadedUpdatedAt(null);
+      setLoadedVersionNum(null);
     } else {
       setEntryMode('catalog');
       setSelectedCatalogVehicle(null);
@@ -263,12 +267,13 @@ export const VehicleFormModal: React.FC<VehicleFormModalProps> = ({
       setVin('');
       setArrivalDate(new Date().toISOString().split('T')[0]);
       setLocation('');
-      setStatus('in_attesa');
+      setStatus('in_lavorazione');
       setNotes('');
       setShopStatus('draft');
       setPublicDescription('');
       setPhotoUrl('');
       setLoadedUpdatedAt(null);
+      setLoadedVersionNum(null);
       setQuickSearchTerm('');
       setQuickSearchResults([]);
       setHasSearchedQuick(false);
@@ -504,8 +509,9 @@ export const VehicleFormModal: React.FC<VehicleFormModalProps> = ({
         vin: vin.trim() ? vin.trim().toUpperCase() : null,
         arrival_date: arrivalDate || null,
         location: location.trim() || null,
-        status: status || 'in_attesa',
+        status: status || 'in_lavorazione',
         notes: notes.trim() || null,
+        description: finalPublicDesc || null,
         public_description: finalPublicDesc || null,
         shop_status: targetShopStatus,
         photo_url: photoUrl.trim() || null,
@@ -515,6 +521,7 @@ export const VehicleFormModal: React.FC<VehicleFormModalProps> = ({
         isEditing && vehicleToEdit
           ? await updateSellerVehicle(sellerId, vehicleToEdit.id, commonPayload, {
               expectedUpdatedAt: loadedUpdatedAt,
+              expectedVersion: loadedVersionNum,
               forceOverwrite: options?.forceOverwrite,
             })
           : await createSellerVehicle(sellerId, commonPayload);
@@ -1284,6 +1291,12 @@ export const VehicleFormModal: React.FC<VehicleFormModalProps> = ({
                           {opt.label}
                         </option>
                       ))}
+                      {status &&
+                        !VEHICLE_STATUS_OPTIONS.some((o) => o.value === status) && (
+                          <option value={status}>
+                            {LEGACY_VEHICLE_STATUS_META[status]?.label || status}
+                          </option>
+                        )}
                     </select>
                   </div>
                   <div className="md:col-span-2">

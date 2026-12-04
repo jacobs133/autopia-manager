@@ -3,7 +3,7 @@ import { isSchemaMissingError } from './vehicleMediaService';
 import type { Database } from '../types/database.types';
 import type {
   EnrichedVehiclePartInquiry,
-  SellerVehiclePartRequest,
+  VehiclePartInquiry,
   VehiclePartInquiryStatus,
 } from '../types/vehicles';
 
@@ -21,31 +21,43 @@ export interface FetchInquiriesResponse {
 }
 
 export function normalizeInquiryStatus(raw?: string | null): VehiclePartInquiryStatus {
-  if (raw === 'new' || raw === 'in_progress' || raw === 'replied' || raw === 'closed') {
-    return raw;
+  switch (raw) {
+    case 'nuova':
+    case 'new':
+      return 'nuova';
+    case 'in_gestione':
+    case 'in_progress':
+      return 'in_gestione';
+    case 'risposta_inviata':
+    case 'replied':
+      return 'risposta_inviata';
+    case 'chiusa':
+    case 'closed':
+      return 'chiusa';
+    default:
+      return 'nuova';
   }
-  return 'new';
 }
 
 export function getAllowedNextInquiryStatuses(
   current: VehiclePartInquiryStatus
 ): VehiclePartInquiryStatus[] {
   switch (current) {
-    case 'new':
-      return ['in_progress', 'replied', 'closed'];
-    case 'in_progress':
-      return ['replied', 'closed', 'new'];
-    case 'replied':
-      return ['closed', 'in_progress'];
-    case 'closed':
-      return ['in_progress'];
+    case 'nuova':
+      return ['in_gestione', 'risposta_inviata', 'chiusa'];
+    case 'in_gestione':
+      return ['risposta_inviata', 'chiusa', 'nuova'];
+    case 'risposta_inviata':
+      return ['chiusa', 'in_gestione'];
+    case 'chiusa':
+      return ['in_gestione'];
     default:
-      return ['new', 'in_progress', 'replied', 'closed'];
+      return ['nuova', 'in_gestione', 'risposta_inviata', 'chiusa'];
   }
 }
 
 /**
- * Recupera le richieste ricambi dei clienti inviate sui veicoli completi in demolizione.
+ * Recupera le richieste ricambi dei clienti inviate sui veicoli completi in demolizione (`public.vehicle_part_inquiries`).
  * Scoped rigorosamente al `sellerId` del demolitore (o sede selezionata dall'admin).
  */
 export async function fetchSellerVehicleInquiries(
@@ -58,9 +70,9 @@ export async function fetchSellerVehicleInquiries(
 
   try {
     let req = client
-      .from('seller_vehicle_part_requests')
+      .from('vehicle_part_inquiries')
       .select(
-        '*, vehicle:seller_vehicles(id, make, model, version, year, internal_code, shop_status, photo_url)'
+        '*, vehicle:seller_vehicles(id, make, model, version, year, status, photo_url, created_at)'
       )
       .eq('seller_id', params.sellerId)
       .order('created_at', { ascending: false })
@@ -78,7 +90,7 @@ export async function fetchSellerVehicleInquiries(
       const term = params.search.trim().replace(/[%*,\\]/g, '');
       if (term) {
         req = req.or(
-          `requested_part_name.ilike.%${term}%,requester_name.ilike.%${term}%,requester_email.ilike.%${term}%,requested_part_notes.ilike.%${term}%`
+          `part_name.ilike.%${term}%,customer_name.ilike.%${term}%,customer_email.ilike.%${term}%,additional_notes.ilike.%${term}%,part_position.ilike.%${term}%`
         );
       }
     }
@@ -105,8 +117,9 @@ export async function fetchSellerVehicleInquiries(
 }
 
 /**
- * Aggiorna lo stato e l'eventuale risposta operativa di una richiesta ricambio su veicolo completo.
- * Non modifica mai automaticamente lo stato o la disponibilità dei ricambi a magazzino.
+ * Aggiorna stato e risposta operativa su `public.vehicle_part_inquiries`.
+ * Utilizza la RPC condivisa `respond_vehicle_part_inquiry` con lock ottimistico su `version_num`
+ * e fallback diretto RLS se necessario.
  */
 export async function updateVehicleInquiryStatus(params: {
   sellerId: string;
@@ -114,66 +127,144 @@ export async function updateVehicleInquiryStatus(params: {
   status: VehiclePartInquiryStatus;
   sellerResponse?: string | null;
   linkedInventoryId?: string | null;
+  expectedVersion?: number | null;
   notifyBuyerId?: string | null;
   vehicleLabel?: string;
   requestedPartName?: string;
-}): Promise<{ data: SellerVehiclePartRequest | null; error: string | null }> {
+}): Promise<{ data: VehiclePartInquiry | null; conflictDetected?: boolean; error: string | null }> {
   const client = getSupabaseClient();
   if (!client) {
     return { data: null, error: 'Client Supabase non disponibile' };
   }
 
   try {
+    const normalizedStatus = normalizeInquiryStatus(params.status);
+    const trimmedResponse =
+      params.sellerResponse !== undefined ? params.sellerResponse?.trim() || null : undefined;
+
+    // 1. Tentativo tramite RPC condivisa con Autopia Shop
+    const { data: rpcData, error: rpcErr } = await client.rpc('respond_vehicle_part_inquiry', {
+      _inquiry_id: params.inquiryId,
+      _status: normalizedStatus,
+      _seller_response: trimmedResponse ?? null,
+      _linked_inventory_id: params.linkedInventoryId ?? null,
+      _expected_version: params.expectedVersion ?? null,
+    });
+
+    if (!rpcErr) {
+      if (rpcData && typeof rpcData === 'object') {
+        const resObj = rpcData as Record<string, unknown>;
+        if (resObj.ok === false) {
+          const code = String(resObj.code || '');
+          const msg = String(resObj.message || 'Errore aggiornamento richiesta');
+          if (code.includes('CONFLICT') || code.includes('CONFLITTO')) {
+            return { data: null, conflictDetected: true, error: msg };
+          }
+          return { data: null, error: msg };
+        }
+      }
+
+      const { data: refreshed } = await client
+        .from('vehicle_part_inquiries')
+        .select('*')
+        .eq('id', params.inquiryId)
+        .eq('seller_id', params.sellerId)
+        .maybeSingle();
+
+      return { data: refreshed || null, error: null };
+    }
+
+    // Se la RPC segnala conflitto ottimistico via RAISE EXCEPTION
+    if (
+      rpcErr.message &&
+      (rpcErr.message.includes('CONFLITTO') || rpcErr.message.toLowerCase().includes('conflict'))
+    ) {
+      return {
+        data: null,
+        conflictDetected: true,
+        error:
+          'La richiesta è stata aggiornata nel frattempo da un altro client. Ricarica la lista prima di rispondere.',
+      };
+    }
+
+    // Se la RPC non corrisponde alla firma / non è esposta, fallback diretto con controllo version_num
+    if (!isSchemaMissingError(rpcErr)) {
+      return { data: null, error: `Errore aggiornamento richiesta: ${rpcErr.message}` };
+    }
+
     const now = new Date().toISOString();
-    const updatePayload: Database['public']['Tables']['seller_vehicle_part_requests']['Update'] = {
-      status: params.status,
+    const updatePayload: Database['public']['Tables']['vehicle_part_inquiries']['Update'] = {
+      status: normalizedStatus,
       updated_at: now,
     };
 
-    if (params.sellerResponse !== undefined) {
-      updatePayload.seller_response = params.sellerResponse?.trim() || null;
+    if (trimmedResponse !== undefined) {
+      updatePayload.seller_response = trimmedResponse;
     }
 
     if (params.linkedInventoryId !== undefined) {
       updatePayload.linked_inventory_id = params.linkedInventoryId || null;
     }
 
-    if (params.status === 'replied' || (params.sellerResponse && params.sellerResponse.trim())) {
+    if (normalizedStatus === 'risposta_inviata' || trimmedResponse) {
       updatePayload.responded_at = now;
     }
 
-    const { data, error } = await client
-      .from('seller_vehicle_part_requests')
-      .update(updatePayload)
+    if (typeof params.expectedVersion === 'number') {
+      updatePayload.version_num = params.expectedVersion + 1;
+    }
+
+    let q = client
+      .from('vehicle_part_inquiries')
+      .update(updateBodyFilter(updatePayload))
       .eq('id', params.inquiryId)
-      .eq('seller_id', params.sellerId)
-      .select('*')
-      .single();
+      .eq('seller_id', params.sellerId);
+
+    if (typeof params.expectedVersion === 'number') {
+      q = q.eq('version_num', params.expectedVersion);
+    }
+
+    const { data, error } = await q.select('*').maybeSingle();
 
     if (error) {
       return { data: null, error: `Errore aggiornamento richiesta: ${error.message}` };
     }
 
-    // Se il cliente era autenticato su Autopia Shop e il demolitore invia risposta, crea notifica in-app
-    if (params.notifyBuyerId && params.status === 'replied' && params.sellerResponse?.trim()) {
+    if (!data && typeof params.expectedVersion === 'number') {
+      return {
+        data: null,
+        conflictDetected: true,
+        error: 'Richiesta modificata nel frattempo da un altro operatore o da Autopia Shop.',
+      };
+    }
+
+    if (
+      params.notifyBuyerId &&
+      normalizedStatus === 'risposta_inviata' &&
+      trimmedResponse
+    ) {
       await client
         .from('notifications')
         .insert({
           user_id: params.notifyBuyerId,
-          type: 'donor_vehicle_part_reply',
+          type: 'vehicle_part_inquiry_replied',
           title: 'Risposta dal demolitore per il ricambio richiesto',
           body: `${params.requestedPartName || 'Ricambio'}${
             params.vehicleLabel ? ` (${params.vehicleLabel})` : ''
-          }: ${params.sellerResponse.trim().slice(0, 140)}`,
+          }: ${trimmedResponse.slice(0, 140)}`,
           link: null,
           channel: 'in_app',
         })
         .then(() => undefined);
     }
 
-    return { data, error: null };
+    return { data: data || null, error: null };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Eccezione aggiornamento richiesta';
     return { data: null, error: msg };
   }
+}
+
+function updateBodyFilter<T extends Record<string, unknown>>(obj: T): T {
+  return obj;
 }

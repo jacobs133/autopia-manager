@@ -33,6 +33,7 @@ import type {
 } from '../../types/vehicles';
 import {
   VEHICLE_STATUS_OPTIONS,
+  LEGACY_VEHICLE_STATUS_META,
   SHOP_VEHICLE_STATUS_OPTIONS,
   FUEL_TYPE_OPTIONS,
   getVehicleInternalCode,
@@ -313,7 +314,7 @@ export const VehiclesManager: React.FC = () => {
         {
           event: '*',
           schema: 'public',
-          table: 'seller_vehicle_part_requests',
+          table: 'vehicle_part_inquiries',
           filter: `seller_id=eq.${sellerId}`,
         },
         () => {
@@ -435,7 +436,7 @@ export const VehiclesManager: React.FC = () => {
 
   const handleQuickShopToggle = async (v: SellerVehicle) => {
     if (!sellerId) return;
-    const currentShop = normalizeShopVehicleStatus(v.shop_status);
+    const currentShop = normalizeShopVehicleStatus(v.shop_status, v.status);
     const nextStatus: ShopVehicleStatus = currentShop === 'published' ? 'unavailable' : 'published';
 
     setRowStatusBusyId(v.id);
@@ -446,6 +447,7 @@ export const VehiclesManager: React.FC = () => {
       vehicleId: v.id,
       nextShopStatus: nextStatus,
       expectedUpdatedAt: v.updated_at,
+      expectedVersion: v.version_num ?? null,
     });
 
     setRowStatusBusyId(null);
@@ -543,27 +545,33 @@ export const VehiclesManager: React.FC = () => {
 
   const openInquiriesCount = useMemo(
     () =>
-      inquiries.filter((i) => ['new', 'in_progress'].includes(normalizeInquiryStatus(i.status)))
+      inquiries.filter((i) => ['nuova', 'in_gestione'].includes(normalizeInquiryStatus(i.status)))
         .length,
     [inquiries]
   );
 
   const publishedInPageCount = useMemo(
-    () => vehicles.filter((v) => normalizeShopVehicleStatus(v.shop_status) === 'published').length,
+    () =>
+      vehicles.filter((v) => normalizeShopVehicleStatus(v.shop_status, v.status) === 'published')
+        .length,
     [vehicles]
   );
 
   const draftOrPausedInPageCount = useMemo(
     () =>
       vehicles.filter((v) => {
-        const st = normalizeShopVehicleStatus(v.shop_status);
+        const st = normalizeShopVehicleStatus(v.shop_status, v.status);
         return st === 'draft' || st === 'unavailable';
       }).length,
     [vehicles]
   );
 
   const getYardStatusBadge = (statusValue: string) => {
-    const found = VEHICLE_STATUS_OPTIONS.find((s) => s.value === statusValue);
+    const found =
+      VEHICLE_STATUS_OPTIONS.find((s) => s.value === statusValue) ||
+      (LEGACY_VEHICLE_STATUS_META[statusValue]
+        ? { value: statusValue, ...LEGACY_VEHICLE_STATUS_META[statusValue] }
+        : undefined);
     if (found) {
       return (
         <span
@@ -576,8 +584,8 @@ export const VehiclesManager: React.FC = () => {
     return <StatusBadge tone="neutral">{statusValue || 'Non specificato'}</StatusBadge>;
   };
 
-  const getShopStatusBadge = (rawStatus?: string | null) => {
-    const st = normalizeShopVehicleStatus(rawStatus);
+  const getShopStatusBadge = (rawShopStatus?: string | null, rawStatus?: string | null) => {
+    const st = normalizeShopVehicleStatus(rawShopStatus, rawStatus);
     const found =
       SHOP_VEHICLE_STATUS_OPTIONS.find((o) => o.value === st) || SHOP_VEHICLE_STATUS_OPTIONS[0];
     return <StatusBadge tone={found.tone}>{found.shortLabel}</StatusBadge>;
@@ -619,7 +627,7 @@ export const VehiclesManager: React.FC = () => {
       extractVehicleMileage(v) ?? '',
       v.color || '',
       v.status,
-      normalizeShopVehicleStatus(v.shop_status),
+      normalizeShopVehicleStatus(v.shop_status, v.status),
       v.location || '',
       v.arrival_date || '',
     ]);
@@ -1004,7 +1012,7 @@ export const VehiclesManager: React.FC = () => {
                   </thead>
                   <tbody className="divide-y divide-[#EEF2F1]">
                     {vehicles.map((v) => {
-                      const shopSt = normalizeShopVehicleStatus(v.shop_status);
+                      const shopSt = normalizeShopVehicleStatus(v.shop_status, v.status);
                       const counts = linkedPartsCounts[v.id] || { total: 0, online: 0 };
                       const km = extractVehicleMileage(v);
                       const isRowBusy = rowStatusBusyId === v.id;
@@ -1100,7 +1108,7 @@ export const VehiclesManager: React.FC = () => {
 
                           <td className="py-3 px-4" onClick={(e) => e.stopPropagation()}>
                             <div className="flex flex-col items-start gap-1.5">
-                              {getShopStatusBadge(v.shop_status)}
+                              {getShopStatusBadge(v.shop_status, v.status)}
                               {shopSt !== 'archived' && (
                                 <button
                                   type="button"
@@ -1235,7 +1243,7 @@ export const VehiclesManager: React.FC = () => {
           onCreatePartDraftFromInquiry={(inq) =>
             setSinglePartTarget({
               vehicleId: inq.seller_vehicle_id,
-              prefillTitle: inq.requested_part_name,
+              prefillTitle: inq.part_name,
             })
           }
           vehiclesIndex={vehicles}

@@ -1,5 +1,6 @@
 import { getSupabaseClient } from './supabaseClient';
 import { fetchEbayConnectionStatus } from './ebayService';
+import { normalizeShopVehicleStatus } from '../types/vehicles';
 
 export interface TimeSeriesPoint {
   key: string;
@@ -256,10 +257,10 @@ export async function fetchDashboardSnapshot(
         ? supabase.from('vehicles').select('id', { count: 'exact', head: true })
         : Promise.resolve({ count: null, error: null }),
       supabase
-        .from('seller_vehicle_part_requests')
+        .from('vehicle_part_inquiries')
         .select('id, status')
         .eq('seller_id', sellerId)
-        .in('status', ['new', 'in_progress'])
+        .in('status', ['nuova', 'in_gestione'])
         .limit(200),
     ]);
 
@@ -337,9 +338,16 @@ export async function fetchDashboardSnapshot(
 
     // Veicoli
     const activeDismantlingVehicles = vehicles.filter(
-      (v) => v.status === 'in_attesa' || v.status === 'bonificato' || v.status === 'in_smontaggio'
+      (v) =>
+        v.status === 'in_lavorazione' ||
+        v.status === 'pubblicato' ||
+        v.status === 'in_attesa' ||
+        v.status === 'bonificato' ||
+        v.status === 'in_smontaggio'
     ).length;
-    const publishedDonorVehicles = vehicles.filter((v) => v.shop_status === 'published').length;
+    const publishedDonorVehicles = vehicles.filter(
+      (v) => normalizeShopVehicleStatus(v.shop_status, v.status) === 'published'
+    ).length;
     const openVehiclePartInquiries = openDonorInquiries.length;
 
     // Ordini & Richieste
@@ -607,7 +615,7 @@ export async function fetchDashboardSnapshot(
             plate: v.plate,
             vin: v.vin,
             internal_code: v.internal_code || null,
-            shop_status: v.shop_status || 'draft',
+            shop_status: normalizeShopVehicleStatus(v.shop_status, v.status),
             status: v.status,
           })),
           orders: orders.slice(0, 100).map((o) => ({

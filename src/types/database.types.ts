@@ -1155,13 +1155,12 @@ export type Database = {
       };
       seller_vehicle_images: {
         Row: {
-          caption: string | null;
+          caption?: string | null;
           category: string;
           created_at: string;
           id: string;
-          is_cover: boolean;
+          is_primary: boolean;
           position: number;
-          seller_id: string;
           seller_vehicle_id: string;
           storage_path: string | null;
           url: string;
@@ -1171,9 +1170,8 @@ export type Database = {
           category?: string;
           created_at?: string;
           id?: string;
-          is_cover?: boolean;
+          is_primary?: boolean;
           position?: number;
-          seller_id: string;
           seller_vehicle_id: string;
           storage_path?: string | null;
           url: string;
@@ -1183,21 +1181,13 @@ export type Database = {
           category?: string;
           created_at?: string;
           id?: string;
-          is_cover?: boolean;
+          is_primary?: boolean;
           position?: number;
-          seller_id?: string;
           seller_vehicle_id?: string;
           storage_path?: string | null;
           url?: string;
         };
         Relationships: [
-          {
-            foreignKeyName: "seller_vehicle_images_seller_id_fkey";
-            columns: ["seller_id"];
-            isOneToOne: false;
-            referencedRelation: "seller_profiles";
-            referencedColumns: ["id"];
-          },
           {
             foreignKeyName: "seller_vehicle_images_seller_vehicle_id_fkey";
             columns: ["seller_vehicle_id"];
@@ -1207,68 +1197,89 @@ export type Database = {
           },
         ];
       };
-      seller_vehicle_part_requests: {
+      vehicle_part_inquiries: {
         Row: {
+          additional_notes: string | null;
           buyer_id: string | null;
           created_at: string;
+          customer_email: string;
+          customer_name: string;
+          customer_phone: string | null;
           id: string;
           linked_inventory_id: string | null;
-          requested_part_name: string;
-          requested_part_notes: string | null;
-          requester_email: string;
-          requester_name: string;
-          requester_phone: string | null;
+          part_name: string;
+          part_position: string | null;
           responded_at: string | null;
+          responded_by: string | null;
           seller_id: string;
           seller_response: string | null;
           seller_vehicle_id: string;
           status: string;
           updated_at: string;
+          vehicle_engine: string | null;
+          vehicle_make: string | null;
+          vehicle_model: string | null;
+          vehicle_year: number | null;
+          version_num: number;
         };
         Insert: {
+          additional_notes?: string | null;
           buyer_id?: string | null;
           created_at?: string;
+          customer_email: string;
+          customer_name: string;
+          customer_phone?: string | null;
           id?: string;
           linked_inventory_id?: string | null;
-          requested_part_name: string;
-          requested_part_notes?: string | null;
-          requester_email: string;
-          requester_name: string;
-          requester_phone?: string | null;
+          part_name: string;
+          part_position?: string | null;
           responded_at?: string | null;
+          responded_by?: string | null;
           seller_id: string;
           seller_response?: string | null;
           seller_vehicle_id: string;
           status?: string;
           updated_at?: string;
+          vehicle_engine?: string | null;
+          vehicle_make?: string | null;
+          vehicle_model?: string | null;
+          vehicle_year?: number | null;
+          version_num?: number;
         };
         Update: {
+          additional_notes?: string | null;
           buyer_id?: string | null;
           created_at?: string;
+          customer_email?: string;
+          customer_name?: string;
+          customer_phone?: string | null;
           id?: string;
           linked_inventory_id?: string | null;
-          requested_part_name?: string;
-          requested_part_notes?: string | null;
-          requester_email?: string;
-          requester_name?: string;
-          requester_phone?: string | null;
+          part_name?: string;
+          part_position?: string | null;
           responded_at?: string | null;
+          responded_by?: string | null;
           seller_id?: string;
           seller_response?: string | null;
           seller_vehicle_id?: string;
           status?: string;
           updated_at?: string;
+          vehicle_engine?: string | null;
+          vehicle_make?: string | null;
+          vehicle_model?: string | null;
+          vehicle_year?: number | null;
+          version_num?: number;
         };
         Relationships: [
           {
-            foreignKeyName: "seller_vehicle_part_requests_seller_id_fkey";
+            foreignKeyName: "vehicle_part_inquiries_seller_id_fkey";
             columns: ["seller_id"];
             isOneToOne: false;
             referencedRelation: "seller_profiles";
             referencedColumns: ["id"];
           },
           {
-            foreignKeyName: "seller_vehicle_part_requests_seller_vehicle_id_fkey";
+            foreignKeyName: "vehicle_part_inquiries_seller_vehicle_id_fkey";
             columns: ["seller_vehicle_id"];
             isOneToOne: false;
             referencedRelation: "seller_vehicles";
@@ -1284,6 +1295,7 @@ export type Database = {
           catalog_vehicle_id: string | null;
           color?: string | null;
           created_at: string;
+          description?: string | null;
           displacement?: string | null;
           engine: string | null;
           fuel_type: string | null;
@@ -1307,6 +1319,7 @@ export type Database = {
           transmission: string | null;
           updated_at: string;
           version: string | null;
+          version_num?: number;
           vin: string | null;
           year: number | null;
         };
@@ -1317,6 +1330,7 @@ export type Database = {
           catalog_vehicle_id?: string | null;
           color?: string | null;
           created_at?: string;
+          description?: string | null;
           displacement?: string | null;
           engine?: string | null;
           fuel_type?: string | null;
@@ -1340,6 +1354,7 @@ export type Database = {
           transmission?: string | null;
           updated_at?: string;
           version?: string | null;
+          version_num?: number;
           vin?: string | null;
           year?: number | null;
         };
@@ -1350,6 +1365,7 @@ export type Database = {
           catalog_vehicle_id?: string | null;
           color?: string | null;
           created_at?: string;
+          description?: string | null;
           displacement?: string | null;
           engine?: string | null;
           fuel_type?: string | null;
@@ -1373,6 +1389,7 @@ export type Database = {
           transmission?: string | null;
           updated_at?: string;
           version?: string | null;
+          version_num?: number;
           vin?: string | null;
           year?: number | null;
         };
@@ -1565,30 +1582,30 @@ export type Database = {
       };
     };
     Views: {
-      public_shop_vehicles: {
+      public_seller_vehicles: {
         Row: {
           available_parts_count: number | null;
           body_style: string | null;
           catalog_vehicle_id: string | null;
           color: string | null;
+          created_at: string | null;
+          description: string | null;
           displacement: string | null;
           engine: string | null;
           fuel_type: string | null;
           generation: string | null;
           id: string | null;
-          internal_code: string | null;
           make: string | null;
           mileage: number | null;
           model: string | null;
           photo_url: string | null;
           power: string | null;
-          public_description: string | null;
           published_at: string | null;
           seller_business_name: string | null;
           seller_city: string | null;
           seller_id: string | null;
           seller_province: string | null;
-          shop_status: string | null;
+          status: string | null;
           transmission: string | null;
           updated_at: string | null;
           version: string | null;
@@ -1606,6 +1623,14 @@ export type Database = {
         Args: { _request_id: string };
         Returns: undefined;
       };
+      change_seller_vehicle_status: {
+        Args: {
+          _expected_version?: number | null;
+          _new_status: string;
+          _vehicle_id: string;
+        };
+        Returns: Json;
+      };
       create_seller_request: {
         Args: { _email: string; _meta: Json; _user_id: string };
         Returns: string;
@@ -1613,8 +1638,8 @@ export type Database = {
       expire_purchase_requests: { Args: never; Returns: number };
       has_role: {
         Args: {
-          _role: Database["public"]["Enums"]["app_role"];
           _user_id: string;
+          _role: Database["public"]["Enums"]["app_role"];
         };
         Returns: boolean;
       };
@@ -1655,6 +1680,25 @@ export type Database = {
           _province?: string;
         };
         Returns: string;
+      };
+      respond_vehicle_part_inquiry: {
+        Args: {
+          _expected_version?: number | null;
+          _inquiry_id: string;
+          _linked_inventory_id?: string | null;
+          _seller_response?: string | null;
+          _status: string;
+        };
+        Returns: Json;
+      };
+      save_seller_vehicle_safe: {
+        Args: {
+          _expected_version?: number | null;
+          _payload: Json;
+          _seller_id: string;
+          _vehicle_id?: string | null;
+        };
+        Returns: Json;
       };
       seller_is_public: { Args: { _seller_id: string }; Returns: boolean };
       seller_respond_request: {

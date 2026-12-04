@@ -33,12 +33,14 @@ import type {
 } from '../../types/vehicles';
 import {
   VEHICLE_STATUS_OPTIONS,
+  LEGACY_VEHICLE_STATUS_META,
   SHOP_VEHICLE_STATUS_OPTIONS,
   VEHICLE_IMAGE_CATEGORIES,
   VEHICLE_INQUIRY_STATUS_OPTIONS,
   extractVehicleMileage,
   getVehicleInternalCode,
   normalizeShopVehicleStatus,
+  normalizeVehicleImageCategory,
   buildPrivacySafeShopPayload,
 } from '../../types/vehicles';
 import {
@@ -160,17 +162,18 @@ export const VehicleDetailsModal: React.FC<VehicleDetailsModalProps> = ({
 
   if (!currentVehicle) return null;
 
-  const shopStatus = normalizeShopVehicleStatus(currentVehicle.shop_status);
+  const shopStatus = normalizeShopVehicleStatus(currentVehicle.shop_status, currentVehicle.status);
   const shopMeta =
     SHOP_VEHICLE_STATUS_OPTIONS.find((o) => o.value === shopStatus) ||
     SHOP_VEHICLE_STATUS_OPTIONS[0];
-  const yardStatusObj = VEHICLE_STATUS_OPTIONS.find((s) => s.value === currentVehicle.status) || {
-    label: currentVehicle.status || 'In lavorazione',
-  };
+  const yardStatusObj = VEHICLE_STATUS_OPTIONS.find((s) => s.value === currentVehicle.status) ||
+    LEGACY_VEHICLE_STATUS_META[currentVehicle.status] || {
+      label: currentVehicle.status || 'In lavorazione',
+    };
   const safeShopPreview = buildPrivacySafeShopPayload(currentVehicle);
   const mileage = extractVehicleMileage(currentVehicle);
   const openInquiriesCount = inquiries.filter((i) =>
-    ['new', 'in_progress'].includes(normalizeInquiryStatus(i.status))
+    ['nuova', 'in_gestione'].includes(normalizeInquiryStatus(i.status))
   ).length;
 
   const handleShopStatusTransition = async (
@@ -187,6 +190,7 @@ export const VehicleDetailsModal: React.FC<VehicleDetailsModalProps> = ({
       vehicleId: currentVehicle.id,
       nextShopStatus: nextStatus,
       expectedUpdatedAt: currentVehicle.updated_at,
+      expectedVersion: currentVehicle.version_num ?? null,
       forceOverwrite,
     });
 
@@ -213,15 +217,20 @@ export const VehicleDetailsModal: React.FC<VehicleDetailsModalProps> = ({
     const res = await updateVehicleInquiryStatus({
       sellerId,
       inquiryId: inq.id,
-      status: 'replied',
+      status: 'risposta_inviata',
       sellerResponse: replyText,
+      expectedVersion: inq.version_num,
       notifyBuyerId: inq.buyer_id,
       vehicleLabel: `${currentVehicle.make} ${currentVehicle.model}`,
-      requestedPartName: inq.requested_part_name,
+      requestedPartName: inq.part_name,
     });
 
     if (res.error) {
       setStatusError(res.error);
+      if (res.conflictDetected) {
+        const refreshed = await fetchSellerVehicleInquiries({ sellerId, vehicleId: currentVehicle.id });
+        setInquiries(refreshed.data || []);
+      }
       return;
     }
     setReplyTargetId(null);
@@ -337,7 +346,7 @@ export const VehicleDetailsModal: React.FC<VehicleDetailsModalProps> = ({
                       variant="danger"
                       onClick={() =>
                         handleShopStatusTransition(
-                          normalizeShopVehicleStatus(conflictRemote.shop_status),
+                          normalizeShopVehicleStatus(conflictRemote.shop_status, conflictRemote.status),
                           true
                         )
                       }
@@ -453,8 +462,9 @@ export const VehicleDetailsModal: React.FC<VehicleDetailsModalProps> = ({
                         />
                         <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between bg-[#121B1A]/80 backdrop-blur-xs text-white px-3 py-1.5 rounded-lg text-[11px]">
                           <span className="font-semibold">
-                            {VEHICLE_IMAGE_CATEGORIES.find((c) => c.value === selectedImage.category)?.label ||
-                              'Dettaglio'}
+                            {VEHICLE_IMAGE_CATEGORIES.find(
+                              (c) => c.value === normalizeVehicleImageCategory(selectedImage.category)
+                            )?.label || 'Dettaglio'}
                           </span>
                           {selectedImage.caption && (
                             <span className="truncate max-w-[60%] text-[#CDE0DC]">
@@ -841,21 +851,24 @@ export const VehicleDetailsModal: React.FC<VehicleDetailsModalProps> = ({
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
                           <StatusBadge tone={meta.tone}>{meta.label}</StatusBadge>
-                          <span className="font-bold text-[#131C1B]">{inq.requested_part_name}</span>
+                          <span className="font-bold text-[#131C1B]">
+                            {inq.part_name}
+                            {inq.part_position ? ` (${inq.part_position})` : ''}
+                          </span>
                         </div>
                         <span className="text-[11px] font-mono text-[#667774]">
                           {new Date(inq.created_at).toLocaleDateString('it-IT')}
                         </span>
                       </div>
 
-                      {inq.requested_part_notes && (
-                        <p className="text-[11px] text-[#374845]">{inq.requested_part_notes}</p>
+                      {inq.additional_notes && (
+                        <p className="text-[11px] text-[#374845]">{inq.additional_notes}</p>
                       )}
 
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#455451]">
                         <span>
-                          {inq.requester_name} · <span className="font-mono">{inq.requester_email}</span>
-                          {inq.requester_phone ? ` · ${inq.requester_phone}` : ''}
+                          {inq.customer_name} · <span className="font-mono">{inq.customer_email}</span>
+                          {inq.customer_phone ? ` · ${inq.customer_phone}` : ''}
                         </span>
                         <div className="flex items-center gap-2">
                           <Button
@@ -874,7 +887,7 @@ export const VehicleDetailsModal: React.FC<VehicleDetailsModalProps> = ({
                               variant="primary"
                               onClick={() => {
                                 onClose();
-                                onAddSinglePart(currentVehicle, inq.requested_part_name);
+                                onAddSinglePart(currentVehicle, inq.part_name);
                               }}
                             >
                               Cataloga pezzo

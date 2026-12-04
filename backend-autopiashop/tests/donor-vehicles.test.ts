@@ -2,6 +2,8 @@ import assert from 'node:assert';
 import {
   buildPrivacySafeShopPayload,
   normalizeShopVehicleStatus,
+  mapShopStatusToVehicleStatus,
+  normalizeVehicleImageCategory,
   getVehicleInternalCode,
   extractVehicleMileage,
   type SellerVehicle,
@@ -46,13 +48,16 @@ const baseVehicle: SellerVehicle = {
   mileage: 138400,
   color: 'Grigio Indio Metallizzato',
   photo_url: 'https://cdn.example.com/golf-front.jpg',
-  status: 'in_smontaggio',
+  status: 'pubblicato',
   shop_status: 'published',
   location: 'Corsia C - Piazzola 14',
   arrival_date: '2026-11-10',
+  description:
+    'Golf VII 2.0 TDI ben tenuta, disponibile per richiesta singoli ricambi. Targa AB123CD, telaio WVWZZZAUZHW123456.',
   public_description:
     'Golf VII 2.0 TDI ben tenuta, disponibile per richiesta singoli ricambi. Targa AB123CD, telaio WVWZZZAUZHW123456.',
   notes: 'Ritirata da Mario Rossi (tel 3331234567) - costo demolizione € 450',
+  version_num: 1,
   created_at: '2026-11-10T09:00:00Z',
   updated_at: '2026-11-12T15:30:00Z',
 };
@@ -64,14 +69,12 @@ console.log('\n[1] Test Privacy & Redazione Dati Riservati (Targa / VIN / Note /
 {
   const safePayload = buildPrivacySafeShopPayload(baseVehicle);
 
-  // L'oggetto pubblico non deve contenere mai proprietà riservate
   const record = safePayload as unknown as Record<string, unknown>;
   assert.strictEqual('plate' in record, false, 'Il payload Shop non deve avere il campo plate');
   assert.strictEqual('vin' in record, false, 'Il payload Shop non deve avere il campo vin');
   assert.strictEqual('location' in record, false, 'Il payload Shop non deve esporre la corsia di piazzale');
   assert.strictEqual('notes' in record, false, 'Il payload Shop non deve esporre le note interne');
 
-  // Eventuali riferimenti a targa/VIN finiti per errore nella descrizione pubblica vengono oscurati
   assert.ok(safePayload.public_description, 'La descrizione pubblica deve essere presente');
   assert.ok(
     !safePayload.public_description!.includes('AB123CD'),
@@ -86,6 +89,19 @@ console.log('\n[1] Test Privacy & Redazione Dati Riservati (Targa / VIN / Note /
     'I riferimenti sensibili redatti devono essere sostituiti dal segnaposto sicuro'
   );
 
+  // Fallback dal campo Shop nativo `description` quando `public_description` non è presente
+  const shopOnlyVehicle: SellerVehicle = {
+    ...baseVehicle,
+    public_description: undefined,
+    shop_status: undefined,
+    status: 'pubblicato',
+    description: 'Ricambi Golf disponibili, targa AB123CD esclusa.',
+  };
+  const safeFromShop = buildPrivacySafeShopPayload(shopOnlyVehicle);
+  assert.strictEqual(safeFromShop.shop_status, 'published');
+  assert.ok(safeFromShop.public_description?.includes('[dato riservato]'));
+  assert.ok(!safeFromShop.public_description?.includes('AB123CD'));
+
   // Verifica generatore descrizione pubblica automatica
   const autoDesc = generatePublicVehicleDescription(baseVehicle);
   assert.ok(autoDesc.includes('Volkswagen Golf 2.0 TDI 150 CV Highline'));
@@ -95,7 +111,7 @@ console.log('\n[1] Test Privacy & Redazione Dati Riservati (Targa / VIN / Note /
   assert.ok(!autoDesc.includes('WVWZZZAUZHW123456'), 'Descrizione auto-generata priva di VIN');
   assert.ok(!autoDesc.includes('Mario Rossi'), 'Descrizione auto-generata priva di note interne');
 
-  console.log('  ✓ Redazione targa, VIN, piazzale e dati proprietario precedente: OK');
+  console.log('  ✓ Redazione targa, VIN, piazzale, fallback description Shop: OK');
 }
 
 // ---------------------------------------------------------------------------
@@ -131,17 +147,33 @@ console.log('\n[2] Test Codice Interno Veicolo Fisico e Compatibilità Chilometr
 }
 
 // ---------------------------------------------------------------------------
-// 3. STATI PUBBLICAZIONE VEICOLO SU AUTOPIA SHOP
+// 3. STATI PUBBLICAZIONE VEICOLO & CATEGORIE IMMAGINI (SHOP <-> MANAGER)
 // ---------------------------------------------------------------------------
-console.log('\n[3] Test Stati Pubblicazione Autopia Shop (4 stati distinti)');
+console.log('\n[3] Test Stati Pubblicazione Bidirezionali (Shop <-> Manager) e Categorie Foto');
 {
   assert.strictEqual(normalizeShopVehicleStatus('published'), 'published');
   assert.strictEqual(normalizeShopVehicleStatus('unavailable'), 'unavailable');
   assert.strictEqual(normalizeShopVehicleStatus('archived'), 'archived');
   assert.strictEqual(normalizeShopVehicleStatus('draft'), 'draft');
-  assert.strictEqual(normalizeShopVehicleStatus(null), 'draft');
-  assert.strictEqual(normalizeShopVehicleStatus('unknown_value'), 'draft');
-  console.log('  ✓ Normalizzazione stati Shop (draft / published / unavailable / archived): OK');
+  assert.strictEqual(normalizeShopVehicleStatus(undefined, 'pubblicato'), 'published');
+  assert.strictEqual(normalizeShopVehicleStatus(undefined, 'temporaneamente_non_disponibile'), 'unavailable');
+  assert.strictEqual(normalizeShopVehicleStatus(undefined, 'archiviato'), 'archived');
+  assert.strictEqual(normalizeShopVehicleStatus(undefined, 'esaurito'), 'archived');
+  assert.strictEqual(normalizeShopVehicleStatus(undefined, 'in_lavorazione'), 'draft');
+  assert.strictEqual(normalizeShopVehicleStatus(null, null), 'draft');
+
+  assert.strictEqual(mapShopStatusToVehicleStatus('published'), 'pubblicato');
+  assert.strictEqual(mapShopStatusToVehicleStatus('unavailable'), 'temporaneamente_non_disponibile');
+  assert.strictEqual(mapShopStatusToVehicleStatus('archived'), 'archiviato');
+  assert.strictEqual(mapShopStatusToVehicleStatus('draft'), 'in_lavorazione');
+
+  assert.strictEqual(normalizeVehicleImageCategory('anteriore'), 'anteriore');
+  assert.strictEqual(normalizeVehicleImageCategory('front'), 'anteriore');
+  assert.strictEqual(normalizeVehicleImageCategory('engine_bay'), 'vano_motore');
+  assert.strictEqual(normalizeVehicleImageCategory('interior'), 'interni');
+  assert.strictEqual(normalizeVehicleImageCategory('unknown'), 'altro');
+
+  console.log('  ✓ Sincronizzazione stati Shop <-> Manager e categorie foto italiane: OK');
 }
 
 // ---------------------------------------------------------------------------
@@ -193,18 +225,26 @@ console.log('\n[4] Test Collegamento Ricambi & Componenti da Catalogare');
 }
 
 // ---------------------------------------------------------------------------
-// 5. STATI RICHIESTE CLIENTI & VALIDAZIONE MEDIA
+// 5. STATI RICHIESTE CLIENTI (`vehicle_part_inquiries`) & VALIDAZIONE MEDIA
 // ---------------------------------------------------------------------------
 console.log('\n[5] Test Flusso Richieste Clienti, Validazione Foto e Fallback Schema');
 {
-  assert.strictEqual(normalizeInquiryStatus('new'), 'new');
-  assert.strictEqual(normalizeInquiryStatus('in_progress'), 'in_progress');
-  assert.strictEqual(normalizeInquiryStatus('replied'), 'replied');
-  assert.strictEqual(normalizeInquiryStatus('closed'), 'closed');
-  assert.strictEqual(normalizeInquiryStatus(undefined), 'new');
+  assert.strictEqual(normalizeInquiryStatus('nuova'), 'nuova');
+  assert.strictEqual(normalizeInquiryStatus('in_gestione'), 'in_gestione');
+  assert.strictEqual(normalizeInquiryStatus('risposta_inviata'), 'risposta_inviata');
+  assert.strictEqual(normalizeInquiryStatus('chiusa'), 'chiusa');
+  assert.strictEqual(normalizeInquiryStatus('new'), 'nuova');
+  assert.strictEqual(normalizeInquiryStatus('in_progress'), 'in_gestione');
+  assert.strictEqual(normalizeInquiryStatus('replied'), 'risposta_inviata');
+  assert.strictEqual(normalizeInquiryStatus('closed'), 'chiusa');
+  assert.strictEqual(normalizeInquiryStatus(undefined), 'nuova');
 
-  assert.deepStrictEqual(getAllowedNextInquiryStatuses('new'), ['in_progress', 'replied', 'closed']);
-  assert.deepStrictEqual(getAllowedNextInquiryStatuses('closed'), ['in_progress']);
+  assert.deepStrictEqual(getAllowedNextInquiryStatuses('nuova'), [
+    'in_gestione',
+    'risposta_inviata',
+    'chiusa',
+  ]);
+  assert.deepStrictEqual(getAllowedNextInquiryStatuses('chiusa'), ['in_gestione']);
 
   const invalidTypeFile = { type: 'application/pdf', size: 1024 } as unknown as File;
   const invalidTypeRes = validateVehicleImageFile(invalidTypeFile);
@@ -224,11 +264,15 @@ console.log('\n[5] Test Flusso Richieste Clienti, Validazione Foto e Fallback Sc
     true
   );
   assert.strictEqual(
+    isSchemaMissingError({ message: 'function public.respond_vehicle_part_inquiry does not exist', code: '42883' }),
+    true
+  );
+  assert.strictEqual(
     isSchemaMissingError({ message: 'permission denied for table seller_vehicles', code: '42501' }),
     false
   );
 
-  console.log('  ✓ Workflow richieste clienti, validazione foto e rilevamento migrazione: OK');
+  console.log('  ✓ Workflow vehicle_part_inquiries, validazione foto e rilevamento migrazione: OK');
 }
 
 console.log('\n===============================================================');

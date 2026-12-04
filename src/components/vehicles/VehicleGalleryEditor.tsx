@@ -11,7 +11,10 @@ import {
   Image as ImageIcon,
 } from 'lucide-react';
 import type { SellerVehicleImage, VehicleImageCategory } from '../../types/vehicles';
-import { VEHICLE_IMAGE_CATEGORIES } from '../../types/vehicles';
+import {
+  VEHICLE_IMAGE_CATEGORIES,
+  normalizeVehicleImageCategory,
+} from '../../types/vehicles';
 import {
   uploadVehiclePhoto,
   addVehiclePhotoByUrl,
@@ -54,7 +57,7 @@ export const VehicleGalleryEditor: React.FC<VehicleGalleryEditorProps> = ({
   const isPersistedVehicle = Boolean(vehicleId);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [selectedCategory, setSelectedCategory] = useState<VehicleImageCategory>('front');
+  const [selectedCategory, setSelectedCategory] = useState<VehicleImageCategory>('anteriore');
   const [urlInput, setUrlInput] = useState('');
   const [captionInput, setCaptionInput] = useState('');
   const [isUploading, setIsUploading] = useState(false);
@@ -194,7 +197,7 @@ export const VehicleGalleryEditor: React.FC<VehicleGalleryEditorProps> = ({
     onImagesChange(
       images.map((item) => ({
         ...item,
-        is_cover: item.id === img.id,
+        is_primary: item.id === img.id,
       }))
     );
     onCoverChanged?.(img.url);
@@ -236,7 +239,7 @@ export const VehicleGalleryEditor: React.FC<VehicleGalleryEditorProps> = ({
     }
     const remaining = images.filter((i) => i.id !== img.id).map((item, idx) => ({
       ...item,
-      is_cover: res.nextCoverUrl ? item.url === res.nextCoverUrl && idx === 0 : false,
+      is_primary: res.nextCoverUrl ? item.url === res.nextCoverUrl && idx === 0 : false,
     }));
     onImagesChange(remaining);
     onCoverChanged?.(res.nextCoverUrl);
@@ -352,7 +355,7 @@ export const VehicleGalleryEditor: React.FC<VehicleGalleryEditorProps> = ({
             <div
               key={img.id}
               className={`bg-white border rounded-xl overflow-hidden flex flex-col ${
-                img.is_cover ? 'border-[#074E44] ring-1 ring-[#074E44]/20' : 'border-[#DCE4E2]'
+                img.is_primary ? 'border-[#074E44] ring-1 ring-[#074E44]/20' : 'border-[#DCE4E2]'
               }`}
             >
               <div className="relative h-36 bg-[#F2F5F4] overflow-hidden">
@@ -362,7 +365,7 @@ export const VehicleGalleryEditor: React.FC<VehicleGalleryEditorProps> = ({
                   className="w-full h-full object-cover"
                 />
                 <div className="absolute top-2 left-2 flex items-center gap-1">
-                  {img.is_cover && (
+                  {img.is_primary && (
                     <StatusBadge tone="brand">
                       <Star className="w-2.5 h-2.5 fill-current" />
                       <span>Copertina</span>
@@ -373,7 +376,7 @@ export const VehicleGalleryEditor: React.FC<VehicleGalleryEditorProps> = ({
 
               <div className="p-2.5 space-y-2 text-[11px]">
                 <select
-                  value={img.category}
+                  value={normalizeVehicleImageCategory(img.category)}
                   disabled={img.id.startsWith('legacy-') || img.id.startsWith('cover-')}
                   onChange={(e) => handleCategoryChange(img, e.target.value as VehicleImageCategory)}
                   className="w-full bg-[#F7FAF9] border border-[#D7E0DE] rounded-md px-2 py-1 text-[11px] font-semibold text-[#1A2322]"
@@ -393,7 +396,7 @@ export const VehicleGalleryEditor: React.FC<VehicleGalleryEditorProps> = ({
 
                 <div className="flex items-center justify-between pt-1 border-t border-[#EEF2F1]">
                   <div className="flex items-center gap-1">
-                    {!img.is_cover && (
+                    {!img.is_primary && (
                       <button
                         type="button"
                         onClick={() => handleSetCover(img)}
